@@ -39,6 +39,10 @@ data class AppColors(
     val greenSoft: Color,
     val greenText: Color,
     val onAccent: Color,
+    /** Texto sobre botones naranjas o verdes. */
+    val onStrong: Color,
+    val hero: Color,
+    val heroTrack: Color,
 )
 
 val LightColors = AppColors(
@@ -48,7 +52,7 @@ val LightColors = AppColors(
     accent = Color(0xFF2457C5), accentDark = Color(0xFF1A3F91), accentSoft = Color(0xFFE6EEFD),
     orange = Color(0xFFB4500E), orangeSoft = Color(0xFFFDEFE4),
     green = Color(0xFF17703F), greenSoft = Color(0xFFE3F4EA), greenText = Color(0xFF145F35),
-    onAccent = Color.White,
+    onAccent = Color.White, onStrong = Color.White, hero = Color(0xFF16294F), heroTrack = Color(0xFF2A4175),
 )
 
 val DarkColors = AppColors(
@@ -58,8 +62,16 @@ val DarkColors = AppColors(
     accent = Color(0xFF8AB0F5), accentDark = Color(0xFFB7CEF9), accentSoft = Color(0xFF1E2C47),
     orange = Color(0xFFF39A5B), orangeSoft = Color(0xFF3A2416),
     green = Color(0xFF5CCB8C), greenSoft = Color(0xFF173226), greenText = Color(0xFF8FE0B1),
-    onAccent = Color(0xFF0D1524),
+    onAccent = Color(0xFF0D1524), onStrong = Color(0xFF14171F), hero = Color(0xFF182541), heroTrack = Color(0xFF2B3B60),
 )
+
+/** Colores de la tarjeta de espacio, iguales en claro y oscuro (siempre es azul noche). */
+object Hero {
+    val text = Color(0xFFF3F6FD)
+    val muted = Color(0xFFB4C2E0)
+    val fill = Color(0xFF8AB0F5)
+    val free = Color(0xFFF6A35F)
+}
 
 val LocalAppColors = staticCompositionLocalOf { LightColors }
 

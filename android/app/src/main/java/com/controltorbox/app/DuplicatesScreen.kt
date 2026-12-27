@@ -1,5 +1,7 @@
 package com.controltorbox.app
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -64,8 +66,8 @@ fun DuplicatesScreen(vm: MainViewModel, state: UiState, nav: Nav) {
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (groups.isEmpty()) item { Text("No hay duplicados.", color = c.muted, modifier = Modifier.padding(16.dp)) }
-            items(groups, key = { it.id }) { g -> GroupCard(g, onKeep = { vm.keepCopy(g.id, it) }, onOpen = { nav.open(Route.Detail(it)) }) }
+            if (groups.isEmpty()) item { EmptyState(Ic.Check, "Nada repetido", "No hay dos copias del mismo título.", good = true) }
+            items(groups, key = { it.id }) { g -> GroupCard(g, Modifier.animateItem(), onKeep = { vm.keepCopy(g.id, it) }, onOpen = { nav.open(Route.Detail(it)) }) }
             if (groups.isNotEmpty()) item {
                 Row(Modifier.padding(horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Icon(Ic.Info, null, tint = c.chipText, modifier = Modifier.size(18.dp))
@@ -107,9 +109,9 @@ private fun copyDetail(r: ItemRow): String {
 }
 
 @Composable
-private fun GroupCard(g: DupGroup, onKeep: (String) -> Unit, onOpen: (String) -> Unit) {
+private fun GroupCard(g: DupGroup, modifier: Modifier, onKeep: (String) -> Unit, onOpen: (String) -> Unit) {
     val c = C.c
-    AppCard(modifier = Modifier.fillMaxWidth()) {
+    AppCard(modifier = modifier.fillMaxWidth()) {
         Column {
             Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp), verticalAlignment = Alignment.Bottom) {
                 Text(g.label, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text, modifier = Modifier.weight(1f))
@@ -117,21 +119,19 @@ private fun GroupCard(g: DupGroup, onKeep: (String) -> Unit, onOpen: (String) ->
             }
             g.members.forEach { r ->
                 val keep = r.key == g.keepKey
+                val bg by animateColorAsState(if (keep) c.greenSoft else c.surface, label = "copia")
+                val ring by animateColorAsState(if (keep) c.green else c.faint, label = "marca")
+                val ringWidth by animateDpAsState(if (keep) 7.dp else 2.dp, label = "grosor")
                 HorizontalDivider(color = if (keep) c.greenSoft else c.chip)
                 Row(
                     Modifier.fillMaxWidth()
-                        .background(if (keep) c.greenSoft else c.surface)
+                        .background(bg)
                         .clickable(role = Role.RadioButton) { onKeep(r.key) }
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Box(
-                        Modifier.size(22.dp).then(
-                            if (keep) Modifier.border(7.dp, c.green, CircleShape).background(c.surface, CircleShape)
-                            else Modifier.border(2.dp, c.faint, CircleShape),
-                        ),
-                    )
+                    Box(Modifier.size(22.dp).background(c.surface, CircleShape).border(ringWidth, ring, CircleShape))
                     Column(Modifier.weight(1f).clickable { onOpen(r.key) }) {
                         Text(copyTitle(r), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.text)
                         Text(copyDetail(r), fontSize = 12.sp, color = if (keep) c.chipText else c.muted)

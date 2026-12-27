@@ -3,6 +3,7 @@ package com.controltorbox.app
 import android.app.Application
 import android.content.Context
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import app.cash.paparazzi.DeviceConfig
@@ -55,7 +56,7 @@ class ScreenshotTest {
     @Test fun descargas() {
         val vm = vm()
         withDownloads(vm)
-        val nav = Nav().apply { open(Route.Downloads) }
+        val nav = Nav(Tab.DOWNLOADS)
         paparazzi.snapshot { Root(vm, nav) }
     }
 
@@ -70,7 +71,7 @@ class ScreenshotTest {
         val vm = vm()
         withDownloads(vm)
         val row = vm.state.value.row("torrent:31")!!
-        paparazzi.snapshot { AppTheme { DetailContent(row, false, null, PlaybackUi(), {}, {}, {}, {}, {}, {}, {}) } }
+        paparazzi.snapshot { AppTheme { CompositionLocalProvider(LocalMotion provides false) { DetailContent(row, false, null, PlaybackUi(), {}, {}, {}, {}, {}, {}, {}) } } }
     }
 
     private val sample = listOf(
@@ -98,7 +99,21 @@ class ScreenshotTest {
 
     @Composable private fun Root(vm: MainViewModel, nav: Nav, dark: Boolean = false) {
         val state by vm.state.collectAsState()
-        AppTheme(dark = dark) { AppRoot(vm, state, nav) }
+        AppTheme(dark = dark) { CompositionLocalProvider(LocalMotion provides false) { AppRoot(vm, state, nav) } }
+    }
+
+    @Test fun cargando() {
+        val vm = vm()
+        vm.setStateForPreview { it.copy(loaded = false) }
+        paparazzi.snapshot { Root(vm, Nav()) }
+    }
+
+    @Test fun revisar_oscuro() {
+        val vm = vm()
+        vm.decide("torrent:3", Decision.DELETE)
+        vm.decide("torrent:4", Decision.KEEP)
+        paparazzi.unsafeUpdateConfig(deviceConfig = DeviceConfig.PIXEL_5.copy(nightMode = NightMode.NIGHT))
+        paparazzi.snapshot { Root(vm, Nav().apply { open(Route.Review) }, dark = true) }
     }
 
     @Test fun inicio_con_actualizacion() {
@@ -186,14 +201,14 @@ class ScreenshotTest {
         vm.store.saveAnalysis("torrent:2", Analysis(AudioStatus.ES, listOf("spa"), listOf(AudioTrack(0, "spa", "Castellano", "AC3", 6, true))))
         vm.rebuildRows()
         val row = vm.state.value.row("torrent:2")!!
-        paparazzi.snapshot { AppTheme { DetailContent(row, false, null, PlaybackUi(), {}, {}, {}, {}, {}, {}, {}) } }
+        paparazzi.snapshot { AppTheme { CompositionLocalProvider(LocalMotion provides false) { DetailContent(row, false, null, PlaybackUi(), {}, {}, {}, {}, {}, {}, {}) } } }
     }
 
     @Test fun ficha_sin_video() {
         val vm = vm()
         vm.loadItems(listOf(item(Kind.WEBDL, 50, "Serie.S01.COMPLETA", 4.0, ago(1), files = listOf("Serie.S01.part1.rar", "Serie.S01.part2.rar"))))
         val row = vm.state.value.row("webdl:50")!!
-        paparazzi.snapshot { AppTheme { DetailContent(row, false, null, PlaybackUi(), {}, {}, {}, {}, {}, {}, {}) } }
+        paparazzi.snapshot { AppTheme { CompositionLocalProvider(LocalMotion provides false) { DetailContent(row, false, null, PlaybackUi(), {}, {}, {}, {}, {}, {}, {}) } } }
     }
 
     @Test fun ficha_sin_analizar() {

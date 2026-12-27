@@ -1,5 +1,6 @@
 package com.controltorbox.app
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -22,11 +23,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -142,25 +143,20 @@ fun PillButton(
     height: Dp = 40.dp,
     horizontalPadding: Dp = 14.dp,
 ) {
-    val content: @Composable RowScope.() -> Unit = {
+    val c = C.c
+    // Al pasar de contorno a relleno (o al revés) el color cambia con suavidad.
+    val container by animateColorAsState(if (filled) color else c.surface, label = "fondo")
+    val content by animateColorAsState(if (!filled) c.text else if (color == c.accent) c.onAccent else c.onStrong, label = "texto")
+    Button(
+        onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = height),
+        border = if (filled) null else BorderStroke(1.dp, c.borderStrong),
+        colors = ButtonDefaults.buttonColors(containerColor = container, contentColor = content),
+        contentPadding = PaddingValues(horizontal = horizontalPadding),
+    ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(14.dp)); Spacer(Modifier.size(5.dp))
         }
-        Text(text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-    }
-    if (filled) {
-        Button(
-            onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = height),
-            colors = ButtonDefaults.buttonColors(containerColor = color, contentColor = if (color == C.c.accent) C.c.onAccent else Color.White),
-            contentPadding = PaddingValues(horizontal = horizontalPadding),
-        ) { content() }
-    } else {
-        OutlinedButton(
-            onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = height),
-            border = BorderStroke(1.dp, C.c.borderStrong),
-            colors = ButtonDefaults.outlinedButtonColors(containerColor = C.c.surface, contentColor = C.c.text),
-            contentPadding = PaddingValues(horizontal = horizontalPadding),
-        ) { content() }
+        Text(text, fontSize = if (height >= 48.dp) 15.sp else 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 
@@ -200,7 +196,7 @@ fun ConfirmDeleteDialog(rows: List<ItemRow>, onConfirm: () -> Unit, onDismiss: (
             }
         },
         confirmButton = {
-            Button(onClick = onConfirm, colors = ButtonDefaults.buttonColors(containerColor = C.c.orange, contentColor = Color.White)) {
+            Button(onClick = onConfirm, colors = ButtonDefaults.buttonColors(containerColor = C.c.orange, contentColor = C.c.onStrong)) {
                 Text("Borrar ${rows.size}")
             }
         },
@@ -214,7 +210,7 @@ fun ItemLine(row: ItemRow, showIcon: Boolean = true, trailingDup: Boolean = true
     val c = C.c
     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         if (showIcon) {
-            IconTile(if (Duplicates.parseName(row.item.name).isSeries) Ic.Tv else Ic.Movie, c.chipText, c.chip, size = 40.dp)
+            IconTile(if (row.isSeries) Ic.Tv else Ic.Movie, c.chipText, c.chip, size = 40.dp)
         }
         Column(Modifier.weight(1f)) {
             Text(row.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)

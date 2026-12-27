@@ -61,6 +61,31 @@ class TorboxApiTest {
         assertTrue(errors.single().contains("caído"))
     }
 
+    @Test fun listReadsEveryPage() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val from = request.requestUrl!!.queryParameter("offset")!!.toInt()
+                return ok((from until minOf(from + 1000, 2300)).joinToString(",", "[", "]") { """{"id":$it,"name":"n$it"}""" })
+            }
+        }
+        assertEquals(2300, api().list(Kind.TORRENT).size)
+    }
+
+    @Test fun readsAreRetriedOn429ButWritesAreNot() = runTest {
+        var calls = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                calls++
+                return if (calls == 1) MockResponse().setResponseCode(429).setHeader("Retry-After", "0").setBody("{}") else ok("[]")
+            }
+        }
+        assertEquals(0, api().list(Kind.USENET).size)
+        assertEquals(2, calls)
+        calls = 0
+        try { api().delete(Kind.TORRENT, 1); fail() } catch (e: TorboxException) { /* sin reintento */ }
+        assertEquals(1, calls)
+    }
+
     @Test fun badTokenIsReported() = runTest {
         try {
             api("bad").listAll(); fail()

@@ -15,7 +15,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
-    private val nav = Nav()
+    private val nav get() = vm.nav
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -26,11 +26,12 @@ class MainActivity : ComponentActivity() {
         Notifications.createChannel(this)
         MonitorWorker.schedule(this)
         if (vm.store.token.isNotBlank()) askNotificationPermission()
-        handleIntent(intent)
+        // Al girar el móvil se recrea la actividad con el mismo aviso: no hay que volver a abrirlo.
+        if (savedInstanceState == null) handleIntent(intent)
         setContent {
             AppTheme {
                 val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) { vm.refresh() }
+                LaunchedEffect(Unit) { vm.refreshIfStale() }
                 AppRoot(vm, state, nav, onTokenSaved = ::askNotificationPermission)
             }
         }
@@ -39,7 +40,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
-        vm.refresh()
+        vm.refreshIfStale()
     }
 
     /** Al tocar una notificación se abre directamente la pantalla que corresponde. */

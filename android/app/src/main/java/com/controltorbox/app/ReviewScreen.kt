@@ -1,30 +1,36 @@
 package com.controltorbox.app
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -32,7 +38,7 @@ import androidx.compose.ui.unit.sp
 fun ReviewScreen(vm: MainViewModel, state: UiState, nav: Nav) {
     val c = C.c
     // La lista se fija al entrar: lo que decides no desaparece mientras revisas.
-    val keys = remember { state.reviewRows.map { it.key } }
+    val keys = rememberSaveable { ArrayList(state.reviewRows.map { it.key }) }
     val rows = keys.mapNotNull { state.row(it) }
     val toDelete = rows.filter { state.decisions[it.key] == Decision.DELETE }
     val kept = rows.count { state.decisions[it.key] == Decision.KEEP }
@@ -52,6 +58,20 @@ fun ReviewScreen(vm: MainViewModel, state: UiState, nav: Nav) {
                     },
                     fontSize = 13.sp, lineHeight = 19.sp, color = c.chipText, modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
                 )
+                if (rows.isNotEmpty()) {
+                    val decided = rows.size - pending
+                    val progress = animatedFraction(decided.toFloat() / rows.size)
+                    Row(
+                        Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        LinearProgressIndicator(
+                            progress = { progress.value }, modifier = Modifier.weight(1f).height(6.dp),
+                            color = c.accent, trackColor = c.border, gapSize = 0.dp, drawStopIndicator = {},
+                        )
+                        Text("$decided de ${rows.size}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.chipText)
+                    }
+                }
             }
         },
         bottomBar = {
@@ -76,10 +96,9 @@ fun ReviewScreen(vm: MainViewModel, state: UiState, nav: Nav) {
         },
     ) { padding ->
         if (rows.isEmpty()) {
-            Text(
-                "No queda nada por revisar.", color = c.muted,
-                modifier = Modifier.padding(padding).fillMaxWidth().padding(32.dp),
-            )
+            Box(Modifier.padding(padding).fillMaxWidth()) {
+                EmptyState(Ic.Check, "Todo revisado", "No queda nada sin español por decidir.", good = true)
+            }
         } else {
             LazyColumn(
                 Modifier.fillMaxSize().padding(padding),
@@ -101,6 +120,8 @@ fun ReviewScreen(vm: MainViewModel, state: UiState, nav: Nav) {
     }
 }
 
+private val VOSE_RE = Regex("\\bvose?\\b", RegexOption.IGNORE_CASE)
+
 /** Por qué está en la lista, en una frase. */
 private fun reason(r: ItemRow, state: UiState): String {
     r.analysis?.episodeSummary?.let { return it }
@@ -110,7 +131,7 @@ private fun reason(r: ItemRow, state: UiState): String {
             Language.displayName(t.language) + when (t.channels) { 6 -> " 5.1"; 8 -> " 7.1"; 2 -> " 2.0"; else -> "" }
         }
     }
-    if (Regex("\\bvose?\\b", RegexOption.IGNORE_CASE).containsMatchIn(r.item.name.replace('.', ' '))) {
+    if (VOSE_RE.containsMatchIn(r.item.name.replace('.', ' '))) {
         return "VOSE: audio original con subtítulos"
     }
     r.duplicate?.let { g ->
@@ -126,11 +147,11 @@ private fun ReviewCard(
     onListen: () -> Unit, onKeep: () -> Unit, onDelete: () -> Unit,
 ) {
     val c = C.c
-    val border = when (decision) {
-        Decision.DELETE -> BorderStroke(2.dp, c.orange)
-        Decision.KEEP -> BorderStroke(2.dp, c.green)
-        null -> BorderStroke(1.dp, c.border)
-    }
+    val color by animateColorAsState(
+        when (decision) { Decision.DELETE -> c.orange; Decision.KEEP -> c.green; null -> c.border }, label = "borde",
+    )
+    val width by animateDpAsState(if (decision == null) 1.dp else 2.dp, label = "grosor")
+    val border = BorderStroke(width, color)
     AppCard(radius = 16.dp, border = border, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

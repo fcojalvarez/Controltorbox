@@ -48,13 +48,15 @@ Tests: `./gradlew testDebugUnitTest` (incluye capturas de pantalla con Paparazzi
 
 ## Versión web
 
-La web tiene el mismo diseño y funciones que la app Android: **Inicio** (espacio con tu
-límite y el de la cuenta dentro de la barra, y tareas «Para limpiar»), revisión guiada
+La web tiene el mismo diseño y funciones que la app Android, con cuatro secciones:
+**Inicio** (espacio ocupado, cuánto puedes liberar, el siguiente paso y cuatro fichas: por
+revisar, duplicados, sin comprobar y caduca pronto), **Biblioteca**, **Descargas** (con el
+número de descargas en marcha) y **Ajustes**. Además tiene revisión guiada
 **Sin audio en español** (Escuchar / Conservar / Borrar), **Duplicados** eligiendo la copia
-a conservar, **Biblioteca** con nombres limpios, filtros, orden y selección múltiple
+a conservar, Biblioteca con nombres limpios, filtros, orden y selección múltiple
 (botón *Seleccionar*), y **ficha** con las pistas de audio, comprobación **episodio a
 episodio** en las series y corrección manual. Se adapta al móvil y al escritorio, en modo
-claro y oscuro. El token y tus límites se guardan en el navegador; las notificaciones
+claro y oscuro, y respeta el ajuste «reducir movimiento» del sistema. El token y tus límites se guardan en el navegador; las notificaciones
 diarias son solo de la app Android.
 
 ## Funciones
@@ -141,6 +143,19 @@ docker run --rm -p 127.0.0.1:8000:8000 -v "$PWD/data:/data" controltorbox
 - Por defecto `uvicorn` escucha en `127.0.0.1`. No expongas la app a Internet: no
   tiene autenticación y permite borrar contenido de tu cuenta.
 - Eliminar en TorBox es **irreversible**.
+- La app solo acepta peticiones hechas desde su propia página y a direcciones locales
+  (`localhost`, una IP, un nombre sin puntos o `.local`, `.lan`, `.home`, `.internal`). Si la
+  usas con un dominio propio, añádelo: `CONTROLTORBOX_ALLOWED_HOSTS=torbox.midominio.com`
+  (varios, separados por comas).
+- La app Android solo instala actualizaciones publicadas en la misma versión de GitHub.
+
+## Qué se pide a TorBox
+
+- Al abrir: las tres listas, las tres colas y los datos de la cuenta, a la vez. Las listas se
+  leen enteras, de 1000 en 1000.
+- Las acciones sobre algo concreto no vuelven a pedir todo si no hace falta; *Recargar* sí.
+- Si TorBox responde que hay demasiadas peticiones, las lecturas esperan lo que indique y se
+  repiten. Borrar, pausar o reanudar nunca se repite solo.
 
 ## Problemas frecuentes
 

@@ -50,7 +50,7 @@ data class TorboxItem(
 ) {
     val key: String get() = "${kind.key}:$id"
 
-    val expiresAtInstant: java.time.Instant? get() = UiState.parseDate(expiresAt)
+    val expiresAtInstant: java.time.Instant? by lazy(LazyThreadSafetyMode.PUBLICATION) { UiState.parseDate(expiresAt) }
 
     /** Aún descargándose (o parado sin terminar). */
     val inProgress: Boolean get() = !downloadFinished
@@ -71,19 +71,19 @@ data class TorboxItem(
             val noSources = (seeds ?: -1) == 0 || (availability != null && availability < 1.0)
             return noSources && downloadSpeed == 0L
         }
-    val mainVideo: TorboxFile? get() = Language.pickMainVideo(files)
+    val mainVideo: TorboxFile? by lazy(LazyThreadSafetyMode.PUBLICATION) { Language.pickMainVideo(files) }
 
     /** Archivos de vídeo sin «samples», ordenados por nombre (los episodios de una temporada). */
-    val videoFiles: List<TorboxFile>
-        get() {
-            val videos = files.filter { it.isVideo }
-            val biggest = videos.maxOfOrNull { it.size } ?: 0
-            return videos.filterNot {
-                Regex("\\bsample\\b", RegexOption.IGNORE_CASE).containsMatchIn(it.name.replace('.', ' ')) && it.size < biggest / 4
-            }.sortedBy { it.displayName.lowercase() }
-        }
+    val videoFiles: List<TorboxFile> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val videos = files.filter { it.isVideo }
+        val biggest = videos.maxOfOrNull { it.size } ?: 0
+        videos.filterNot { SAMPLE_RE.containsMatchIn(it.name.replace('.', ' ')) && it.size < biggest / 4 }
+            .sortedBy { it.displayName.lowercase() }
+    }
     val totalSize: Long get() = if (size > 0) size else files.sumOf { it.size }
 }
+
+private val SAMPLE_RE = Regex("\\bsample\\b", RegexOption.IGNORE_CASE)
 
 /** Algo en la cola de TorBox, esperando a empezar. */
 data class QueuedItem(val kind: Kind, val id: Long, val name: String, val createdAt: String?, val hash: String) {
