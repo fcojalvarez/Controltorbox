@@ -5,11 +5,21 @@ torrents, usenet y descargas web.
 """
 from __future__ import annotations
 
+import logging
+import time
 from dataclasses import dataclass
 
 import httpx
 
+# httpx registra cada URL en nivel INFO y «requestdl» lleva el token en la URL:
+# así nunca acaba en los registros, aunque se active el nivel INFO.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 DEFAULT_BASE_URL = "https://api.torbox.app/v1/api"
+PAGE_SIZE = 1000   # máximo de elementos que TorBox devuelve por petición
+MAX_PAGES = 50     # tope de seguridad
+RETRY_STATUS = {429, 503}
+MAX_RETRY_WAIT = 10.0
 
 
 @dataclass(frozen=True)
@@ -81,17 +91,53 @@ class TorboxClient:
             payload = resp.json()
         except ValueError:
             raise TorboxError(f"Respuesta no válida de TorBox (HTTP {resp.status_code})")
+        if not isinstance(payload, dict):
+            raise TorboxError(f"Respuesta no válida de TorBox (HTTP {resp.status_code})")
         if resp.status_code >= 400 or not payload.get("success", False):
-            detail = payload.get("detail") or payload.get("error") or resp.text
+            detail = payload.get("detail") or payload.get("error") or resp.text[:200]
             raise TorboxError(f"TorBox: {detail} (HTTP {resp.status_code})")
         return payload.get("data")
 
+    def _request(self, method: str, path: str, **kwargs):
+        """Petición a TorBox. Los fallos de red salen como TorboxError (sin URL: lleva el token).
+
+        Solo las lecturas se reintentan si TorBox pide esperar (429/503): repetir una
+        operación como borrar no es seguro.
+        """
+        attempts = 3 if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                resp = self._client.request(method, path, **kwargs)
+            except httpx.TimeoutException:
+                raise TorboxError("TorBox tarda demasiado en responder.") from None
+            except httpx.HTTPError as exc:
+                raise TorboxError(f"No se pudo contactar con TorBox ({type(exc).__name__}).") from None
+            if resp.status_code in RETRY_STATUS and attempt < attempts - 1:
+                self._sleep(retry_wait(resp.headers.get("retry-after"), attempt))
+                continue
+            return self._unwrap(resp)
+
+    _sleep = staticmethod(time.sleep)
+
+    def _list_all(self, path: str, **extra) -> list[dict]:
+        """Recorre todas las páginas: TorBox devuelve como mucho 1000 elementos por petición."""
+        out: list[dict] = []
+        seen: set = set()
+        for page in range(MAX_PAGES):
+            params = {**extra, "bypass_cache": "true", "limit": PAGE_SIZE, "offset": page * PAGE_SIZE}
+            data = self._request("GET", path, params=params) or []
+            new = [d for d in data if d.get("id") not in seen]
+            seen.update(d.get("id") for d in new)
+            out += new
+            # Sin elementos nuevos: el servidor ignora «offset».
+            if len(data) < PAGE_SIZE or not new:
+                break
+        return out
+
     # -- API ---------------------------------------------------------------
     def list(self, kind: str) -> list[dict]:
-        k = KINDS[kind]
-        resp = self._client.get(k.list_path, params={"bypass_cache": "true"})
-        data = self._unwrap(resp)
-        return data or []
+        """Todos los elementos de un tipo, recién leídos (quien llama decide cuándo reutilizar)."""
+        return self._list_all(KINDS[kind].list_path)
 
     def delete(self, kind: str, item_id: int) -> None:
         self.control(kind, item_id, "delete")
@@ -99,49 +145,30 @@ class TorboxClient:
     def control(self, kind: str, item_id: int, operation: str) -> None:
         """Operaciones sobre una descarga: delete, reannounce, pause, resume."""
         k = KINDS[kind]
-        resp = self._client.post(
-            k.control_path,
+        self._request(
+            "POST", k.control_path,
             # TorBox exige también "all" (False = solo este elemento).
             json={k.control_id_field: int(item_id), "operation": operation, "all": False},
         )
-        self._unwrap(resp)
 
     def queued(self, kind: str) -> list[dict]:
         """Cola de TorBox (aún sin empezar) para un tipo de descarga."""
-        resp = self._client.get("/queued/getqueued", params={"type": kind, "bypass_cache": "true"})
-        return self._unwrap(resp) or []
+        return self._list_all("/queued/getqueued", type=kind)
 
-    def control_queued(self, kind: str, queued_id: int, operation: str) -> None:
-        """Iniciar («start») o borrar («delete») algo de la cola.
-
-        La API no documenta el formato exacto. Se envía primero lo mismo que una CLI de TorBox
-        que funciona con la API real ({queued_id, operation}); si no lo acepta, se prueba con el
-        tipo, y para iniciar también «resume».
-        """
-        ops = ["start", "resume"] if operation == "start" else [operation]
-        bodies = []
-        for op in ops:
-            bodies.append({"queued_id": int(queued_id), "operation": op})
-            bodies.append({"queued_id": int(queued_id), "operation": op, "type": kind})
-        last = None
-        for body in bodies:
-            try:
-                self._unwrap(self._client.post("/queued/controlqueued", json=body))
-                return
-            except TorboxError as exc:
-                last = exc
-        raise last
+    def control_queued(self, queued_id: int, operation: str) -> None:
+        """Iniciar («start») o borrar («delete») algo de la cola (formato del SDK oficial)."""
+        self._request("POST", "/queued/controlqueued", json={"queued_id": int(queued_id), "operation": operation})
 
     def account(self) -> dict:
         """Plan de la cuenta y, si TorBox lo indica, su límite de almacenamiento en bytes."""
-        resp = self._client.get("/user/me", params={"settings": "false"})
-        data = self._unwrap(resp) or {}
+        data = self._request("GET", "/user/me", params={"settings": "false"}) or {}
         return parse_account(data)
 
     def download_link(self, kind: str, item_id: int, file_id: int) -> str:
         k = KINDS[kind]
-        resp = self._client.get(
-            k.requestdl_path,
+        link = self._request(
+            "GET", k.requestdl_path,
+            # Este endpoint solo admite el token como parámetro de la URL.
             params={
                 "token": self._api_key,
                 k.requestdl_id_param: int(item_id),
@@ -149,10 +176,18 @@ class TorboxClient:
                 "redirect": "false",
             },
         )
-        link = self._unwrap(resp)
         if not isinstance(link, str) or not link:
             raise TorboxError("TorBox no devolvió un enlace de descarga.")
         return link
+
+
+def retry_wait(header: str | None, attempt: int) -> float:
+    """Segundos de espera: lo que diga «Retry-After» o, si no, 1 s, 2 s…"""
+    try:
+        wait = float(header)
+    except (TypeError, ValueError):
+        wait = 2.0 ** attempt
+    return max(0.0, min(MAX_RETRY_WAIT, wait))
 
 
 PLAN_NAMES = {0: "Free", 1: "Essential", 2: "Pro", 3: "Standard"}

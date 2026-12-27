@@ -2,7 +2,7 @@
 
 /* ==========================================================================
    Controltorbox (web) — misma estructura que la app Android:
-   Inicio · Biblioteca · Ajustes, revisión guiada, duplicados y ficha.
+   Inicio · Biblioteca · Descargas · Ajustes, revisión guiada, duplicados y ficha.
    ========================================================================== */
 
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -154,13 +154,17 @@ const downloadingRows = () => state.items.filter((it) => it.in_progress).sort((a
 const RANK = { es: 2, unknown: 1, no_es: 0 };
 
 const state = {
-  status: null, account: null, items: [], queued: [], busy: new Set(), loaded: false, analyzing: null,
+  status: null, account: null, items: [], index: new Map(), queued: [], busy: new Set(), loaded: false, analyzing: null,
   filter: "all", search: "", selecting: false, selected: new Set(),
   reviewKeys: null, decisions: new Map(), dupKeep: {},
   detail: null,
 };
 
-const byKey = (k) => state.items.find((it) => keyOf(it) === k);
+const byKey = (k) => state.index.get(k);
+function setItems(items) {
+  state.items = items;
+  state.index = new Map(items.map((it) => [keyOf(it), it]));
+}
 const timeOf = (it) => parseDate(it.created_at);
 
 function sortItems(list, how) {
@@ -199,8 +203,20 @@ function dupGroups() {
 }
 
 function matchFilter(it, f) {
-  return { all: true, no_es: it.audio_status === "no_es", unknown: it.audio_status === "unknown" && it.has_video,
-    dups: !!it.duplicate_group, es: it.audio_status === "es", expiring: isSoon(expTime(it)) }[f];
+  switch (f) {
+    case "no_es": return it.audio_status === "no_es";
+    case "unknown": return it.audio_status === "unknown" && it.has_video;
+    case "dups": return !!it.duplicate_group;
+    case "es": return it.audio_status === "es";
+    case "expiring": return isSoon(expTime(it));
+    default: return true;
+  }
+}
+/* Lo que se puede borrar sin dudas: sin español confirmado y copias repetidas (sin contar dos veces). */
+function reclaimable() {
+  const keys = new Set(reviewRows().filter((it) => it.audio_status === "no_es").map(keyOf));
+  for (const g of dupGroups()) for (const m of g.toDelete) keys.add(keyOf(m));
+  return [...keys].reduce((s, k) => s + (byKey(k)?.size || 0), 0);
 }
 function libraryRows() {
   const q = state.search.trim().toLowerCase();
@@ -220,9 +236,9 @@ let toastTimer = null;
 function toast(msg) {
   const el = $("#toast");
   el.textContent = msg;
-  el.classList.remove("hidden");
+  el.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 4000);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 4000);
 }
 function setLoading(on) {
   let el = $(".loading-bar");
@@ -253,26 +269,36 @@ const badge = (it) => it.has_video ? `<span class="badge ${it.audio_status}">${S
 const isSeries = (it) => / · T\d/.test(it.title);
 
 /* -------------------------- Acciones ------------------------------------ */
-async function load() {
-  setLoading(true);
+let loadSeq = 0;
+/* fresh: vuelve a leer TorBox. Sin él, el servidor recalcula con la última lectura
+   (marcar, conservar, analizar o borrar no necesitan pedir otra vez toda la biblioteca). */
+async function load({ fresh = true } = {}) {
+  const seq = ++loadSeq;
+  if (fresh) setLoading(true);
   try {
-    state.status = await api("/api/status");
-    if (!state.status.api_key_configured) { state.loaded = true; render(); return; }
-    try { Object.assign(state.status, await api("/api/settings")); } catch (_) { /* opcional */ }
-    const data = await api("/api/items");
-    state.items = data.items;
+    if (fresh || !state.status) {
+      state.status = await api("/api/status");
+      if (!state.status.api_key_configured) { state.loaded = true; render(); return; }
+    }
+    if (fresh) {
+      // En paralelo con la lista; no son imprescindibles.
+      if (!state.account) api("/api/account").then((a) => { state.account = a; if (state.loaded) render(); }).catch(() => {});
+      api("/api/queued").then((q) => { state.queued = q.queued; if (state.loaded) render(); }).catch(() => {});
+    }
+    const data = await api(`/api/items${fresh ? "?fresh=true" : ""}`);
+    if (seq !== loadSeq) return;            // ya hay una lectura más nueva en marcha
+    setItems(data.items);
+    const first = !state.loaded;
     state.loaded = true;
-    const keys = new Set(state.items.map(keyOf));
-    for (const k of [...state.selected]) if (!keys.has(k)) state.selected.delete(k);
-    render();
-    api("/api/account").then((a) => { state.account = a; render(); }).catch(() => {});
-    api("/api/queued").then((q) => { state.queued = q.queued; render(); }).catch(() => {});
+    for (const k of [...state.selected]) if (!state.index.has(k)) state.selected.delete(k);
+    render({ enter: first });
+    if (data.errors?.length) toast(`No se pudo leer todo: ${data.errors.join(" · ")}`);
   } catch (err) {
     state.loaded = true;
     render();
     showError(err.message);
   } finally {
-    setLoading(false);
+    if (fresh) setLoading(false);
   }
 }
 
@@ -285,8 +311,10 @@ async function deleteKeys(keys) {
     const ok = data.results.filter((r) => r.ok);
     const failed = data.results.filter((r) => !r.ok);
     const freed = ok.reduce((s, r) => s + (byKey(`${r.kind}:${r.id}`)?.size || 0), 0);
-    for (const r of ok) state.selected.delete(`${r.kind}:${r.id}`);
-    await load();
+    const gone = new Set(ok.map((r) => `${r.kind}:${r.id}`));
+    for (const k of gone) state.selected.delete(k);
+    transition(() => { setItems(state.items.filter((it) => !gone.has(keyOf(it)))); render(); }, "fade");
+    await load({ fresh: false });            // recalcula los duplicados
     if (failed.length) showError(`No se pudieron borrar ${failed.length}:\n${failed[0].error}`);
     else toast(`Borrados ${ok.length} · liberados ${fmtSize(freed)}`);
   } catch (err) {
@@ -299,19 +327,23 @@ async function deleteKeys(keys) {
 async function analyzeUnknown() {
   const targets = reviewRows().filter((it) => it.audio_status === "unknown");
   if (!targets.length || state.analyzing) return;
-  state.analyzing = `Analizando ${targets.length}…`;
-  render();
+  let errors = 0, withEs = 0;
   try {
-    const data = await api("/api/analyze", { items: targets.map((it) => ({ kind: it.kind, id: it.id })) });
-    const errors = data.results.filter((r) => r.error && !r.status).length;
-    const withEs = data.results.filter((r) => r.status === "es").length;
-    state.analyzing = null;
-    await load();
+    // De 4 en 4 para ver el avance y no dejar una petición abierta durante minutos.
+    for (let i = 0; i < targets.length; i += 4) {
+      state.analyzing = { done: i, total: targets.length };
+      render();
+      const data = await api("/api/analyze", { items: targets.slice(i, i + 4).map((it) => ({ kind: it.kind, id: it.id })) });
+      errors += data.results.filter((r) => r.error && !r.status).length;
+      withEs += data.results.filter((r) => r.status === "es").length;
+      await load({ fresh: false });
+    }
     toast(`Analizados ${targets.length - errors}: ${withEs} con español${errors ? ` · ${errors} no se pudieron leer` : ""}`);
   } catch (err) {
+    showError(err.message);
+  } finally {
     state.analyzing = null;
     render();
-    showError(err.message);
   }
 }
 
@@ -322,131 +354,197 @@ function route() {
 }
 const go = (h) => { location.hash = h; };
 
+const TABS = ["inicio", "biblioteca", "descargas", "ajustes"];
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const trail = [];                  // pantallas recorridas, para saber si se avanza o se vuelve
+const scrolls = new Map();         // posición de cada pantalla, para volver al mismo sitio
+let shown = location.hash || "#/inicio";
+
+/* Cambia la pantalla con una transición del navegador, si la tiene. */
+function transition(update, kind) {
+  if (!document.startViewTransition || calm.matches || document.hidden) { update(); return; }
+  document.documentElement.dataset.nav = kind;
+  const t = document.startViewTransition(update);
+  t.ready.catch(() => {});
+  t.finished.catch(() => {}).finally(() => {
+    for (const el of document.querySelectorAll(".morph")) el.classList.remove("morph");
+  });
+}
+const titleOf = (hash) => document.querySelector(`#view a[href="${CSS.escape(hash)}"] .t`);
+
 window.addEventListener("hashchange", () => {
+  const from = shown, to = location.hash || "#/inicio";
+  shown = to;
+  scrolls.set(from, window.scrollY);
   const r = route();
-  if (r.name !== "revisar" && r.name !== "item") { state.reviewKeys = null; state.decisions.clear(); }
-  if (r.name !== "biblioteca") { state.selecting = false; state.selected.clear(); }
-  if (r.name !== "item") { stopAudio(); state.detail = null; }
-  if (r.name === "item") openDetail(`${r.args[0]}:${r.args[1]}`);
-  render();
-  window.scrollTo(0, 0);
+  const back = trail[trail.length - 1] === to;
+  if (back) trail.pop(); else trail.push(from);
+  const tab = TABS.includes(r.name);
+  const fromTab = TABS.includes(from.replace(/^#\/?/, "").split("/")[0] || "inicio");
+  if (r.name === "item") titleOf(to)?.classList.add("morph");   // el título viaja a la ficha
+  transition(() => {
+    if (r.name !== "revisar" && r.name !== "item") { state.reviewKeys = null; state.decisions.clear(); }
+    if (r.name !== "biblioteca") { state.selecting = false; state.selected.clear(); }
+    if (r.name !== "item") { stopAudio(); state.detail = null; }
+    if (r.name === "item") openDetail(`${r.args[0]}:${r.args[1]}`);
+    if (r.name === "biblioteca" && r.args[0] === "caduca") state.filter = "expiring";
+    render();
+    window.scrollTo(0, back ? scrolls.get(to) || 0 : 0);
+    if (from.startsWith("#/item/") && back) titleOf(from)?.classList.add("morph");
+  }, tab && fromTab ? "fade" : back || tab ? "back" : "forward");
 });
 
 /* -------------------------- Render -------------------------------------- */
-function render() {
+/* Actualiza solo lo que cambia. Repintar todo perdía el foco y el desplazamiento de los
+   filtros, y no dejaba animar los cambios (barras, tarjetas, botones). */
+function patch(root, html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  patchChildren(root, tpl.content);
+}
+const nodeKey = (n) => (n.nodeType === 1 ? n.getAttribute("data-k") : null);
+function patchChildren(old, next) {
+  const keyed = new Map();
+  for (const n of old.children) { const k = nodeKey(n); if (k) keyed.set(k, n); }
+  let cur = old.firstChild;
+  for (const want of [...next.childNodes]) {
+    const k = nodeKey(want);
+    let have = k ? keyed.get(k) : cur;
+    if (!k) while (have && nodeKey(have)) have = have.nextSibling;
+    if (have && have.nodeType === want.nodeType && have.nodeName === want.nodeName) {
+      if (have === cur) cur = cur.nextSibling; else old.insertBefore(have, cur);
+      if (k) keyed.delete(k);
+      patchNode(have, want);
+    } else {
+      old.insertBefore(want, cur);
+    }
+  }
+  while (cur) { const n = cur.nextSibling; cur.remove(); cur = n; }
+}
+function patchNode(el, want) {
+  if (el.nodeType !== 1) { if (el.nodeValue !== want.nodeValue) el.nodeValue = want.nodeValue; return; }
+  if (el.isEqualNode(want) && el.nodeName !== "INPUT") return;
+  for (const { name } of [...el.attributes]) if (!want.hasAttribute(name)) el.removeAttribute(name);
+  for (const { name, value } of [...want.attributes]) if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+  if (el.nodeName === "INPUT") {
+    el.checked = want.hasAttribute("checked");
+    if (el !== document.activeElement && el.value !== want.value) el.value = want.value;
+  }
+  if (el.nodeName === "SELECT") { patchChildren(el, want); el.value = want.value; return; }
+  patchChildren(el, want);
+}
+
+const skeleton = () => `<div class="skeletons" role="status" aria-label="Cargando tu TorBox">
+  <div class="sk" style="height:32px;width:45%"></div><div class="sk" style="height:210px"></div>
+  <div class="tiles">${'<div class="sk" style="height:132px"></div>'.repeat(4)}</div></div>`;
+const PAGES = {
+  inicio: [() => pageHome(), "Inicio"], biblioteca: [() => pageLibrary(), "Biblioteca"], ajustes: [() => pageSettings(), "Ajustes"],
+  revisar: [() => pageReview(), "Sin audio en español"], duplicados: [() => pageDups(), "Duplicados"],
+  item: [() => pageDetail(), "Ficha"], descargas: [() => pageDownloads(), "Descargas"],
+};
+let painted = null;
+function render({ enter = false } = {}) {
   const r = route();
   const view = $("#view");
-  const tabs = $("#tabs");
-  if (state.status && !state.status.api_key_configured) {
-    tabs.classList.add("hidden");
-    view.innerHTML = pageWelcome();
-    return;
+  const nav = $("#tabs");
+  const welcome = state.status && !state.status.api_key_configured;
+  const [page, title] = PAGES[r.name] || PAGES.inicio;
+  const isTab = TABS.includes(r.name) || !PAGES[r.name];
+  document.body.classList.toggle("no-nav", !!welcome);
+  document.body.classList.toggle("sub", !isTab);
+  nav.classList.toggle("hidden", !!welcome);
+  for (const a of nav.querySelectorAll("a")) {
+    if (a.dataset.tab === (isTab ? r.name : "")) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   }
-  if (!state.loaded) { view.innerHTML = '<p class="empty">Cargando…</p>'; return; }
-  const isTab = ["inicio", "biblioteca", "ajustes"].includes(r.name);
-  tabs.classList.toggle("hidden", !isTab);
-  for (const a of tabs.querySelectorAll("a")) {
-    if (a.dataset.tab === r.name) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
-  }
-  const page = {
-    inicio: pageHome, biblioteca: pageLibrary, ajustes: pageSettings,
-    revisar: pageReview, duplicados: pageDups, item: pageDetail, descargas: pageDownloads,
-  }[r.name] || pageHome;
-  view.innerHTML = page();
-  $(".shell").className = "shell" + (isTab ? "" : " no-tabs");
-  if (r.name === "biblioteca") bindLibrary();
+  const active = downloadingRows().length + state.queued.length;
+  const badge = $("#dl-count");
+  badge.textContent = active > 99 ? "99+" : active;
+  badge.classList.toggle("hidden", !active);
+  document.title = welcome ? "Controltorbox" : `${title} · Controltorbox`;
+  const html = welcome ? pageWelcome() : state.loaded ? page() : skeleton();
+  const id = welcome ? "welcome" : state.loaded ? [r.name, ...r.args].join("/") : "loading";
+  if (painted === id) patch(view, html);
+  else { view.innerHTML = html; painted = id; }
+  view.classList.toggle("enter", enter);
 }
 
 /* ---- Inicio ---- */
-function storageBar() {
+function storageCard() {
   const used = state.items.reduce((s, it) => s + (it.size || 0), 0);
+  const free = Math.min(used, reclaimable());
   const { account, alert } = limits();
   const scale = Math.max(account ?? alert ?? used, used, 1);
   const over = alert != null && used > alert;
-  const colors = { torrent: "var(--accent)", usenet: "color-mix(in srgb, var(--accent) 55%, transparent)", webdl: "color-mix(in srgb, var(--accent) 30%, transparent)" };
   const parts = ["torrent", "usenet", "webdl"].map((k) => [k, state.items.filter((it) => it.kind === k).reduce((s, it) => s + it.size, 0)]).filter(([, s]) => s > 0);
-  const usedPct = Math.min(100, (used / scale) * 100);
-  let segs = "";
-  for (const [k, size] of parts) segs += `<div class="seg" style="width:${(size / scale) * 100}%;background:${over ? "var(--orange)" : colors[k]}"></div>`;
-  const end = account ? fmtSize(account) : alert ? fmtSize(alert) : "";
-  let mark = "";
-  if (account && alert && alert < scale) {
-    const x = (alert / scale) * 100;
-    // El texto va a la derecha de la marca (o del relleno, si lo pasa); si no cabe, a la izquierda.
-    const start = Math.max(x, usedPct);
-    const pos = start < 62 ? `left:calc(${start}% + 6px)` : `right:calc(${100 - x}% + 6px)`;
-    mark = `<div class="mark" style="left:calc(${x}% - 1px)"></div><span class="lbl" style="${pos}">${fmtSize(alert)}</span>`;
-  }
+  const pct = (n) => (n / scale) * 100;
   const [num, unit] = fmtSize(used).split(" ");
   return `
-    <section class="card pad storage">
-      <div class="row"><span class="grow muted" style="font-size:13px;font-weight:500">Espacio ocupado</span>
-        ${state.account?.plan_name ? `<span style="font-size:13px;font-weight:600;color:var(--chip-text)">Plan ${esc(state.account.plan_name)}</span>` : ""}</div>
-      <div class="row" style="align-items:baseline;gap:6px;margin-top:6px">
-        <span class="big-num">${num}</span><span class="unit">${unit}</span>
-        <span class="grow"></span><span class="muted" style="font-size:13px">${state.items.length} elementos</span></div>
-      <div class="bar" role="img" aria-label="Ocupado ${fmtSize(used)}${alert ? `, tu límite ${fmtSize(alert)}` : ""}${account ? `, cuenta ${fmtSize(account)}` : ""}">
-        ${segs}${mark}${end ? `<span class="lbl end">${end}</span>` : ""}</div>
-      <div class="legend">${parts.map(([k, s]) => `<span><span class="dot" style="background:${colors[k]}"></span>${KIND_LABEL[k]} ${fmtSize(s)}</span>`).join("")}</div>
+    <section class="hero ${over ? "over" : ""}">
+      <div class="row"><span class="grow hero-label">Espacio ocupado</span>
+        ${state.account?.plan_name ? `<span class="hero-plan">Plan ${esc(state.account.plan_name)}</span>` : ""}</div>
+      <div class="hero-num"><strong>${num}</strong><span>${unit}${account ? ` de ${fmtSize(account)}` : ""}</span></div>
+      <div class="bar" role="img" aria-label="Ocupado ${fmtSize(used)}, ${fmtSize(free)} se pueden liberar${alert ? `, tu límite ${fmtSize(alert)}` : ""}${account ? `, cuenta ${fmtSize(account)}` : ""}">
+        <div class="fill" style="width:${pct(used)}%"><div class="free" style="width:${used ? (free / used) * 100 : 0}%"></div></div>
+        ${alert && alert < scale ? `<div class="mark" style="left:${pct(alert)}%"></div>` : ""}
+      </div>
+      <div class="legend">
+        ${alert ? `<span class="${over ? "warn" : ""}"><i class="key-mark"></i>${over ? `Has pasado tu límite de ${fmtSize(alert)}` : `Tu límite: ${fmtSize(alert)}`}</span>` : ""}
+        ${parts.map(([k, s]) => `<span>${KIND_LABEL[k]} ${fmtSize(s)}</span>`).join("")}
+      </div>
+      ${free > 0 ? `<div class="hero-free"><i class="key-free"></i><span class="grow">Puedes liberar <strong>${fmtSize(free)}</strong></span></div>` : ""}
     </section>`;
+}
+
+function tile({ href, act, tone, icon, value, label, sub, action, progress }) {
+  const tag = href ? "a" : act ? "button" : "div";
+  const attrs = [href ? `href="${href}"` : "", act ? `data-act="${act}"` : ""].join(" ");
+  return `<${tag} class="tile-card ${tone} ${href || act ? "" : "done"}" data-k="${esc(label)}" ${attrs}>
+    <span class="tile-top"><span class="tile ${tone}">${icon}</span>${href ? ICON.chev : ""}</span>
+    <span class="tile-value">${value}</span>
+    <span class="tile-label">${label}</span>
+    <span class="tile-sub">${sub}</span>
+    ${progress != null ? `<span class="mini-bar"><i style="width:${progress}%"></i></span>` : ""}
+    ${action ? `<span class="tile-action">${action}</span>` : ""}
+  </${tag}>`;
 }
 
 function pageHome() {
   const review = reviewRows();
-  const unknown = review.filter((it) => it.audio_status === "unknown").length;
-  const sure = review.length - unknown;
+  const sure = review.filter((it) => it.audio_status === "no_es");
+  const unknown = review.length - sure.length;
   const groups = dupGroups();
-  const freeable = groups.reduce((s, g) => s + g.freeable, 0);
-  const recent = sortItems(state.items, "date_desc").filter((it) => timeOf(it) !== null).slice(0, 3);
-  const reviewSub = review.length
-    ? [sure ? `${sure} seguro${sure > 1 ? "s" : ""}` : null, unknown ? `${unknown} por comprobar` : null].filter(Boolean).join(" + ") + ` · hasta ${fmtSize(review.reduce((s, it) => s + it.size, 0))}`
-    : "Todo revisado";
-  const task = (href, enabled, tile, icon, title, sub, color) => enabled
-    ? `<a class="task" href="${href}"><span class="tile ${tile}">${icon}</span><span class="grow"><div class="t">${title}</div><div class="s">${sub}</div></span><span class="act" style="color:${color}">Revisar</span>${ICON.chev}</a>`
-    : `<div class="task"><span class="tile ${tile}">${icon}</span><span class="grow"><div class="t">${title}</div><div class="s">${sub}</div></span></div>`;
+  const exp = expiringRows();
+  const recent = sortItems(state.items, "date_desc").filter((it) => timeOf(it) !== null).slice(0, 5);
+  const size = (l) => fmtSize(l.reduce((s, it) => s + (it.size || 0), 0));
+  const an = state.analyzing;
+  const next = sure.length ? ["#/revisar", "Revisar lo que no tiene español"] : groups.length ? ["#/duplicados", "Revisar duplicados"] : review.length ? ["#/revisar", "Revisar los que faltan"] : null;
   return `
-    <header class="top">
-      <div class="grow"><div class="over">Controltorbox</div><h1>Tu TorBox</h1></div>
-      <button class="icon-btn" data-act="reload" aria-label="Recargar">${ICON.refresh}</button>
-    </header>
-    ${storageBar()}
-    ${downloadsCard()}
-    <h2 class="section-title">Para limpiar</h2>
-    <div class="stack">
-      ${task("#/revisar", review.length > 0, "orange", ICON.noaudio, "Sin audio en español", reviewSub, "var(--orange)")}
-      ${task("#/duplicados", groups.length > 0, "blue", ICON.copy, "Duplicados", groups.length
-        ? `${groups.length} título${groups.length > 1 ? "s" : ""} repetido${groups.length > 1 ? "s" : ""} · libera ${fmtSize(freeable)}` : "No hay títulos repetidos", "var(--accent)")}
-      ${(() => { const exp = expiringRows(); return exp.length ? `<a class="task" href="#/biblioteca" data-act="filter-expiring">
-        <span class="tile orange">${ICON.clock}</span><span class="grow"><div class="t">Caduca pronto</div>
-        <div class="s">${exp.length} elemento${exp.length > 1 ? "s" : ""} · el primero ${expiryLabel(expTime(exp[0]))}</div></span>
-        <span class="act" style="color:var(--orange)">Ver</span>${ICON.chev}</a>` : ""; })()}
-      <div class="task">
-        <span class="tile gray">${ICON.wave}</span>
-        <span class="grow"><div class="t">Idioma sin comprobar</div><div class="s">${esc(state.analyzing ||
-          (unknown ? `${unknown} elemento${unknown > 1 ? "s" : ""} · el nombre no lo dice` : "Todo comprobado"))}</div></span>
-        ${unknown ? `<button class="btn outline" data-act="analyze-unknown" ${state.analyzing ? "disabled" : ""}>Analizar</button>` : ""}
+    <header class="top"><h1>Tu TorBox</h1>
+      <button class="icon-btn" data-act="reload" aria-label="Recargar">${ICON.refresh}</button></header>
+    <div class="home">
+      <div class="home-main">
+        ${storageCard()}
+        ${next ? `<a class="btn big wide" href="${next[0]}">${next[1]}</a>` : ""}
+      </div>
+      <div class="tiles">
+        ${tile({ href: review.length ? "#/revisar" : null, tone: review.length ? "orange" : "green", icon: review.length ? ICON.noaudio : ICON.check,
+    value: review.length, label: "Por revisar", sub: review.length ? (sure.length ? `${sure.length} sin español · ${size(sure)}` : "Idioma por confirmar") : "Todo revisado" })}
+        ${tile({ href: groups.length ? "#/duplicados" : null, tone: groups.length ? "blue" : "green", icon: groups.length ? ICON.copy : ICON.check,
+    value: groups.length, label: "Duplicados", sub: groups.length ? `Libera ${fmtSize(groups.reduce((s, g) => s + g.freeable, 0))}` : "Nada repetido" })}
+        ${tile({ act: unknown && !an ? "analyze-unknown" : null, tone: unknown || an ? "gray" : "green", icon: unknown || an ? ICON.wave : ICON.check,
+    value: unknown, label: "Sin comprobar", sub: an ? `Analizando ${Math.min(an.done + 4, an.total)} de ${an.total}…` : unknown ? "El nombre no lo dice" : "Todo comprobado",
+    action: unknown && !an ? "Analizar audio" : null, progress: an ? (an.done / an.total) * 100 : null })}
+        ${tile({ href: exp.length ? "#/biblioteca/caduca" : null, tone: exp.length ? "orange" : "green", icon: exp.length ? ICON.clock : ICON.check,
+    value: exp.length, label: "Caduca pronto", sub: exp.length ? cap(expiryLabel(expTime(exp[0]))) : "Nada en 7 días" })}
       </div>
     </div>
     ${recent.length ? `<h2 class="section-title">Añadido hace poco</h2>
       <div class="list">${recent.map((it) => `
-        <a class="line" href="#/item/${it.kind}/${it.id}">
+        <a class="line" data-k="${keyOf(it)}" href="#/item/${it.kind}/${it.id}">
+          <span class="tile gray small">${isSeries(it) ? ICON.tv : ICON.movie}</span>
           <span class="grow"><div class="t ellipsis">${esc(it.title)}</div><div class="small muted">${[relDate(timeOf(it)), fmtSize(it.size)].filter(Boolean).join(" · ")}</div></span>
           ${badge(it)}
         </a>`).join("")}</div>` : ""}`;
-}
-
-function downloadsCard() {
-  const dl = downloadingRows();
-  if (!dl.length && !state.queued.length) return "";
-  const stalled = dl.filter((it) => it.stalled).length;
-  const active = dl.length - stalled;
-  const sub = [active ? `${active} descargando` : null, stalled ? `${stalled} atascada${stalled > 1 ? "s" : ""}` : null,
-    state.queued.length ? `${state.queued.length} en cola` : null].filter(Boolean).join(" · ");
-  const color = stalled ? "var(--orange)" : "var(--accent)";
-  return `<a class="task" href="#/descargas" style="margin-top:14px">
-    <span class="tile ${stalled ? "orange" : "blue"}">${ICON.download}</span>
-    <span class="grow"><div class="t">Descargas</div><div class="s">${sub}</div></span>
-    <span class="act" style="color:${color}">Ver</span>${ICON.chev}</a>`;
 }
 
 /* ---- Descargas y cola ---- */
@@ -459,12 +557,12 @@ function downloadActions(it) {
   ].join("");
 }
 function downloadCard(it) {
-  return `<article class="review ${it.stalled ? "del" : ""}">
-    <a href="#/item/${it.kind}/${it.id}" style="text-decoration:none;color:inherit">
+  return `<article class="review ${it.stalled ? "del" : ""}" data-k="${keyOf(it)}">
+    <a class="plain" href="#/item/${it.kind}/${it.id}">
       <div class="t">${esc(it.title)}</div><div class="small muted">${KIND_LABEL[it.kind]} · ${fmtSize(it.size)}</div></a>
-    <div class="dl-bar"><div style="width:${Math.round((it.progress || 0) * 100)}%;${it.stalled ? "background:var(--orange)" : ""}"></div></div>
-    <div class="small" style="color:${it.stalled ? "var(--orange)" : "var(--chip-text)"}">${esc(downloadLine(it))}</div>
-    <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">${downloadActions(it)}
+    <div class="dl-bar ${it.stalled ? "stalled" : it.paused ? "paused" : "live"}"><div style="width:${Math.round((it.progress || 0) * 100)}%"></div></div>
+    <div class="small ${it.stalled ? "warn" : "soft"}">${esc(downloadLine(it))}</div>
+    <div class="row actions">${downloadActions(it)}
       <button class="btn outline" data-act="delete-key" data-key="${keyOf(it)}">${ICON.trash}Borrar</button></div>
   </article>`;
 }
@@ -473,19 +571,21 @@ function pageDownloads() {
   const stalled = dl.filter((it) => it.stalled);
   const active = dl.filter((it) => !it.stalled);
   return `
-    <header class="sub-top"><a class="icon-btn plain" href="#/inicio" aria-label="Volver">${ICON.back}</a><h1>Descargas</h1></header>
-    <p class="lead">Lo que TorBox está descargando, lo que se ha atascado y lo que está en cola.</p>
-    ${!dl.length && !state.queued.length ? '<p class="empty">No hay nada descargándose ni en cola.</p>' : ""}
-    ${stalled.length ? `<h2 class="section-title">Atascadas · ${stalled.length}</h2><div class="stack">${stalled.map(downloadCard).join("")}</div>` : ""}
-    ${active.length ? `<h2 class="section-title">Descargando · ${active.length}</h2><div class="stack">${active.map(downloadCard).join("")}</div>` : ""}
-    ${state.queued.length ? `<h2 class="section-title">En cola · ${state.queued.length}</h2><div class="stack">${state.queued.map((q) => {
+    <header class="top"><h1>Descargas</h1>
+      <button class="icon-btn" data-act="reload" aria-label="Recargar">${ICON.refresh}</button></header>
+    ${!dl.length && !state.queued.length ? empty(ICON.download, "Nada en marcha", "Lo que TorBox descargue o tenga en cola aparecerá aquí.") : ""}
+    ${stalled.length ? `<h2 class="section-title">Atascadas · ${stalled.length}</h2><div class="stack cards">${stalled.map(downloadCard).join("")}</div>` : ""}
+    ${active.length ? `<h2 class="section-title">Descargando · ${active.length}</h2><div class="stack cards">${active.map(downloadCard).join("")}</div>` : ""}
+    ${state.queued.length ? `<h2 class="section-title">En cola · ${state.queued.length}</h2><div class="stack cards">${state.queued.map((q) => {
       const k = `queued:${q.kind}:${q.id}`, busy = state.busy.has(k) ? "disabled" : "";
-      return `<div class="task"><span class="grow"><div class="t">${esc(q.title || q.name)}</div>
+      return `<div class="task" data-k="${k}"><span class="grow"><div class="t">${esc(q.title || q.name)}</div>
         <div class="s">${[KIND_LABEL[q.kind], relDate(parseDate(q.created_at)) ? `en cola ${relDate(parseDate(q.created_at))}` : null].filter(Boolean).join(" · ")}</div></span>
         <button class="btn" data-act="queued" data-kind="${q.kind}" data-id="${q.id}" data-op="start" ${busy}>Iniciar</button>
         <button class="btn outline" data-act="queued" data-kind="${q.kind}" data-id="${q.id}" data-op="delete" ${busy}>Quitar</button></div>`;
     }).join("")}</div>` : ""}`;
 }
+
+const empty = (icon, title, text) => `<div class="empty"><span class="tile gray">${icon}</span><strong>${title}</strong><span>${text}</span></div>`;
 
 async function busyAction(key, fn, done) {
   if (state.busy.has(key)) return;
@@ -517,11 +617,14 @@ function pageReview() {
     kept ? `${kept} conservado${kept > 1 ? "s" : ""}` : null, pending ? `${pending} pendiente${pending > 1 ? "s" : ""}` : null].filter(Boolean).join(" · ");
   return `
     <header class="sub-top"><a class="icon-btn plain" href="#/inicio" aria-label="Volver">${ICON.back}</a><h1>Sin audio en español</h1></header>
-    <p class="lead">Escucha si dudas y decide. <strong>No se borra nada</strong> hasta que pulses el botón de abajo.</p>
-    <div class="stack">${rows.length ? rows.map((it) => {
+    ${rows.length ? `<div class="steps"><div class="steps-bar" role="img" aria-label="${rows.length - pending} de ${rows.length} decididos">
+      <i class="del" style="width:${(del.length / rows.length) * 100}%"></i><i class="keep" style="width:${(kept / rows.length) * 100}%"></i></div>
+      <span class="small muted">${rows.length - pending} de ${rows.length}</span></div>
+    <p class="lead">Escucha si dudas y decide. <strong>No se borra nada</strong> hasta que pulses el botón de abajo.</p>` : ""}
+    <div class="stack cards">${rows.length ? rows.map((it) => {
       const d = state.decisions.get(keyOf(it));
       return `
-      <article class="review ${d === "del" ? "del" : d === "keep" ? "keep" : ""}">
+      <article class="review ${d === "del" ? "del" : d === "keep" ? "keep" : ""}" data-k="${keyOf(it)}">
         <div class="row" style="align-items:flex-start">
           <div class="grow"><div class="t">${esc(it.title)}</div><div class="small muted ellipsis">${esc(it.name)} · ${fmtSize(it.size)}</div></div>
           ${badge(it)}
@@ -533,7 +636,7 @@ function pageReview() {
           <button class="btn ${d === "del" ? "orange" : "outline"}" data-act="decide" data-key="${keyOf(it)}" data-d="del" aria-pressed="${d === "del"}">${d === "del" ? ICON.check : ""}Borrar</button>
         </div>
       </article>`;
-    }).join("") : '<p class="empty">No queda nada por revisar.</p>'}</div>
+    }).join("") : empty(ICON.check, "Todo revisado", "No queda nada sin audio en español por decidir.")}</div>
     ${rows.length ? `<div class="actionbar"><div>
       <div class="grow"><div class="t">${title}</div><div class="small muted">${sub}</div></div>
       <button class="btn orange big" data-act="apply-review" ${del.length || kept ? "" : "disabled"}>${del.length ? `Borrar ${del.length}` : "Guardar"}</button>
@@ -545,11 +648,11 @@ async function applyReview() {
   const del = [...state.decisions].filter(([, d]) => d === "del").map(([k]) => k);
   if (del.length && !(await confirmDelete(del.map(byKey).filter(Boolean)))) return;
   try {
-    for (const k of keep) { const it = byKey(k); if (it) await api(`/api/items/${it.kind}/${it.id}/kept`, { kept: true }, "PUT"); }
+    await Promise.all(keep.map(byKey).filter(Boolean).map((it) => api(`/api/items/${it.kind}/${it.id}/kept`, { kept: true }, "PUT")));
   } catch (err) { showError(err.message); return; }
   go("#/inicio");
   if (del.length) await deleteKeys(del);
-  else { await load(); toast(`Guardado: ${keep.length} conservado(s).`); }
+  else { await load({ fresh: false }); toast(`Guardado: ${keep.length} conservado(s).`); }
 }
 
 /* ---- Duplicados ---- */
@@ -569,8 +672,8 @@ function pageDups() {
   return `
     <header class="sub-top"><a class="icon-btn plain" href="#/inicio" aria-label="Volver">${ICON.back}</a><h1>Duplicados</h1></header>
     <p class="lead">Elige qué copia conservar. Te sugerimos la que tiene español o, si empatan, la más grande.</p>
-    <div class="stack" style="gap:14px">${groups.length ? groups.map((g) => `
-      <section class="group" role="radiogroup" aria-label="${esc(g.label)}">
+    <div class="stack cards">${groups.length ? groups.map((g) => `
+      <section class="group" data-k="${esc(g.id)}" role="radiogroup" aria-label="${esc(g.label)}">
         <div class="head"><h2>${esc(g.label)}</h2><span class="small muted">${g.members.length} copias · ${fmtSize(g.members.reduce((s, m) => s + m.size, 0))}</span></div>
         ${g.members.map((m) => { const keep = keyOf(m) === g.keep; return `
           <button class="copy ${keep ? "keep" : ""}" role="radio" aria-checked="${keep}" data-act="keep-copy" data-group="${esc(g.id)}" data-key="${keyOf(m)}">
@@ -578,9 +681,9 @@ function pageDups() {
             <span class="grow"><div style="font-size:14px;font-weight:600">${esc(copyTitle(m))}</div><div class="small muted">${esc(copyDetail(m))}</div></span>
             ${keep ? '<span class="state" style="color:var(--green)">Conservar</span>' : `<span class="state" style="color:var(--orange)">${ICON.trash}Se borrará</span>`}
           </button>`; }).join("")}
-      </section>`).join("") : '<p class="empty">No hay duplicados.</p>'}
-      ${groups.length ? `<div class="info">${ICON.info}<span>Toca otra copia para conservarla en su lugar. Se detectan por título y año; si una tiene el título en español y otra en inglés, no se emparejan.</span></div>` : ""}
+      </section>`).join("") : empty(ICON.check, "Sin duplicados", "No tienes títulos repetidos.")}
     </div>
+    ${groups.length ? `<div class="info">${ICON.info}<span>Toca otra copia para conservarla en su lugar. Se detectan por título y año; si una tiene el título en español y otra en inglés, no se emparejan.</span></div>` : ""}
     ${groups.length ? `<div class="actionbar"><div>
       <div class="grow"><div class="t">Liberar ${fmtSize(del.reduce((s, m) => s + m.size, 0))}</div>
       <div class="small muted">Se borrarán ${del.length} copia${del.length !== 1 ? "s" : ""}, se conservan ${groups.length}</div></div>
@@ -600,8 +703,8 @@ function libraryLine(it) {
     <span class="grow"><div class="t ellipsis">${esc(it.title)}</div><div class="small ellipsis ${warn ? "" : "muted"}" ${warn ? 'style="color:var(--orange)"' : ""}>${esc(meta)}</div></span>
     <span class="end">${badge(it)}${it.duplicate_group ? '<span class="dup">Duplicado</span>' : ""}</span>`;
   return state.selecting
-    ? `<div class="line ${sel ? "selected" : ""}" role="checkbox" aria-checked="${sel}" aria-label="${esc(it.title)}" tabindex="0" data-act="toggle-sel" data-key="${keyOf(it)}">${inner}</div>`
-    : `<a class="line" href="#/item/${it.kind}/${it.id}">${inner}</a>`;
+    ? `<div data-k="s-${keyOf(it)}" class="line ${sel ? "selected" : ""}" role="checkbox" aria-checked="${sel}" aria-label="${esc(it.title)}" tabindex="0" data-act="toggle-sel" data-key="${keyOf(it)}">${inner}</div>`
+    : `<a class="line" data-k="${keyOf(it)}" href="#/item/${it.kind}/${it.id}">${inner}</a>`;
 }
 function libraryList() {
   const rows = libraryRows();
@@ -614,30 +717,32 @@ function libraryList() {
         <button class="link" data-act="selecting">${state.selecting ? "Cancelar" : "Seleccionar"}</button>
       </span>
     </div>
-    ${rows.length ? `<div class="list">${rows.map(libraryLine).join("")}</div>` : '<p class="empty">No hay nada con estos filtros.</p>'}`;
+    ${rows.length ? `<div class="list long">${rows.map(libraryLine).join("")}</div>` : empty(ICON.search, "Nada por aquí", "Prueba con otro filtro o cambia la búsqueda.")}`;
 }
 function pageLibrary() {
   const sel = state.items.filter((it) => state.selected.has(keyOf(it)));
   return `
     <header class="top"><h1>${state.selecting ? `${sel.length} seleccionados` : "Biblioteca"}</h1></header>
-    <label class="search">${ICON.search}<span class="hidden">Buscar</span>
-      <input id="search" type="search" placeholder="Buscar película o serie" value="${esc(state.search)}" autocomplete="off"></label>
+    <div class="finder"><label class="search">${ICON.search}
+      <input id="search" aria-label="Buscar película o serie" type="search" placeholder="Buscar película o serie" value="${esc(state.search)}" autocomplete="off"></label>
     <div class="chips" role="group" aria-label="Filtros">${[...FILTERS].sort(([a], [b]) => (b === state.filter && b === "expiring") - (a === state.filter && a === "expiring")).map(([k, label]) => {
       const n = state.items.filter((it) => matchFilter(it, k)).length;
       if (k === "expiring" && !n && state.filter !== k) return "";
-      return `<button class="chip" data-act="filter" data-f="${k}" aria-pressed="${state.filter === k}">${label}${k === "dups" ? "" : ` · ${n}`}</button>`;
-    }).join("")}</div>
+      return `<button class="chip" data-k="f-${k}" data-act="filter" data-f="${k}" aria-pressed="${state.filter === k}">${label}${k === "dups" ? "" : ` <b>${n}</b>`}</button>`;
+    }).join("")}</div></div>
     <div id="lib-list">${libraryList()}</div>
     ${state.selecting && sel.length ? `<div class="selbar"><div>
       <div class="grow"><div style="font-size:14px;font-weight:700">${sel.length} seleccionados</div><div class="small muted">${fmtSize(sel.reduce((s, it) => s + it.size, 0))}</div></div>
       <button class="btn orange" data-act="delete-selected">${ICON.trash}Borrar</button>
     </div></div>` : ""}`;
 }
-function bindLibrary() {
-  const input = $("#search");
-  if (!input) return;
-  input.addEventListener("input", () => { state.search = input.value; $("#lib-list").innerHTML = libraryList(); });
-}
+let searchFrame = 0;
+document.addEventListener("input", (e) => {
+  if (e.target.id !== "search") return;
+  state.search = e.target.value;
+  cancelAnimationFrame(searchFrame);
+  searchFrame = requestAnimationFrame(() => { const list = $("#lib-list"); if (list) patch(list, libraryList()); });
+});
 
 /* ---- Ficha ---- */
 function openDetail(key) {
@@ -657,7 +762,7 @@ async function loadTracks(refresh, quiet = false) {
   render();
   try {
     d.info = await api(`/api/items/${it.kind}/${it.id}/tracks${refresh ? "?refresh=true" : ""}`);
-    if (!quiet) await load();
+    if (!quiet) await load({ fresh: false });
   } catch (err) {
     d.error = err.message;
   } finally {
@@ -730,18 +835,18 @@ function pageDetail() {
   const manual = it.audio_source === "manual" ? it.audio_status : null;
   const meta = [it.quality || null, KIND_LABEL[it.kind], fmtSize(it.size), shortDate(timeOf(it)) ? `añadido el ${shortDate(timeOf(it))}` : null].filter(Boolean).join(" · ");
   return `
-    <header class="sub-top"><button class="icon-btn plain" data-act="back" aria-label="Volver">${ICON.back}</button><span class="grow"></span></header>
+    <header class="sub-top"><button class="icon-btn plain" data-act="back" aria-label="Volver">${ICON.back}</button></header>
     <div style="padding:0 4px 14px">
-      <h1 style="margin:0;font-size:24px;font-weight:700;letter-spacing:-0.02em">${esc(it.title)}</h1>
+      <h1 class="detail-title">${esc(it.title)}</h1>
       <div class="muted" style="font-size:13px;margin-top:4px">${esc(meta)}</div>
       <div class="small muted" style="margin-top:2px">${esc(it.name)}</div>
       ${it.duplicate_group ? `<div class="small" style="margin-top:6px;color:var(--accent);font-weight:600">Tienes otra copia de «${esc(it.duplicate_label)}»</div>` : ""}
       ${expTime(it) != null ? `<div class="small" style="margin-top:6px;${isSoon(expTime(it)) ? "color:var(--orange);font-weight:600" : "color:var(--muted)"}">TorBox lo quitará el ${shortDate(expTime(it))} · ${expiryLabel(expTime(it))}</div>` : ""}
     </div>
     <div class="stack" style="gap:14px">
-      ${it.in_progress ? `<section class="card pad" ${it.stalled ? 'style="border:2px solid var(--orange)"' : ""}>
+      ${it.in_progress ? `<section class="card pad ${it.stalled ? "alert" : ""}">
         <h2 style="margin:0;font-size:16px;${it.stalled ? "color:var(--orange)" : ""}">${it.stalled ? "Descarga atascada" : it.paused ? "Descarga en pausa" : "Descargando"}</h2>
-        <div class="dl-bar"><div style="width:${Math.round(it.progress * 100)}%;${it.stalled ? "background:var(--orange)" : ""}"></div></div>
+        <div class="dl-bar ${it.stalled ? "stalled" : it.paused ? "paused" : "live"}"><div style="width:${Math.round(it.progress * 100)}%"></div></div>
         <div class="small" style="color:var(--chip-text)">${esc(downloadLine(it))}</div>
         ${it.stalled ? '<p class="small muted">No encuentra fuentes. Reanunciar pide a TorBox que las busque otra vez; si sigue igual, quizá convenga borrarla.</p>' : ""}
         <div class="row" style="gap:8px;margin-top:10px">${downloadActions(it)}</div></section>` : ""}
@@ -766,7 +871,7 @@ function pageDetail() {
           <p class="small muted">TorBox no permite borrar archivos sueltos: se borra el elemento completo.</p></div>` : ""}
       </section>` : ""}
     </div>
-    <div class="actionbar" style="background:var(--bg);border-top:0"><div>
+    <div class="actionbar clear"><div>
       <button class="btn danger-outline" data-act="delete-one">${ICON.trash}Borrar de TorBox · ${fmtSize(it.size)}</button>
     </div></div>`;
 }
@@ -774,7 +879,9 @@ function pageDetail() {
 /* ---- Audio ---- */
 const audio = $("#audio");
 let audioUrl = null;
+let clipSeq = 0;
 function stopAudio() {
+  clipSeq++;
   audio.pause();
   if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = null; }
   audio.removeAttribute("src");
@@ -806,9 +913,12 @@ async function playTrack(i) {
   const btn = document.querySelector(`[data-act="play"][data-i="${i}"]`);
   if (btn) btn.innerHTML = '<span class="spinner"></span>';
   try {
+    const mine = ++clipSeq;
     const res = await authFetch(`/api/items/${it.kind}/${it.id}/clip?${params}`);
     if (!res.ok) await parseResponse(res);
-    audioUrl = URL.createObjectURL(await res.blob());
+    const blob = await res.blob();
+    if (mine !== clipSeq) return;            // se pidió otra pista o se salió de la ficha
+    audioUrl = URL.createObjectURL(blob);
     audio.src = audioUrl;
     await audio.play();
     d.playing = i; d.clipStart = start; d.current = start;
@@ -853,7 +963,7 @@ function pageSettings() {
     <p class="small muted" style="margin:8px 4px 0">Los avisos diarios con notificaciones están en la app Android.</p>
     <h2 class="group-title">Aplicación</h2>
     <section class="card" style="padding:0 16px">
-      <div class="setting"><div class="grow"><div class="t">Versión ${esc(window.APP_VERSION || st.version || "")}</div>
+      <div class="setting"><div class="grow"><div class="t">Versión ${esc($('meta[name="app-version"]').content || st.version || "")}</div>
         <div class="small muted">Se actualiza con «git pull» y reiniciando la app</div></div></div>
       <div class="setting"><div class="grow"><div class="t">Análisis y escucha del audio</div>
         <div class="small muted">${st.ffprobe ? "ffmpeg disponible" : "No se encuentra ffmpeg: ejecuta «pip install -r requirements.txt»"}</div></div></div>
@@ -868,7 +978,7 @@ async function changeToken() {
   if (v === "logout") {
     setToken(null);
     try { await authFetch("/api/settings/api_key", { method: "DELETE" }); } catch (_) { /* nada */ }
-    state.items = []; state.account = null;
+    setItems([]); state.account = null; state.queued = [];
     return load();
   }
   if (v !== "save") return;
@@ -877,6 +987,7 @@ async function changeToken() {
   try {
     await api("/api/settings", { api_key: t }, "PUT");
     setToken(t);
+    state.account = null;
     await load();
     toast("Token guardado en este navegador.");
   } catch (err) {
@@ -903,6 +1014,7 @@ async function connect(btn) {
   try {
     await api("/api/settings", { api_key: t }, "PUT");
     setToken(t);
+    state.account = null;
     go("#/inicio");
     await load();
   } catch (err) {
@@ -920,7 +1032,7 @@ document.addEventListener("click", async (e) => {
   const d = state.detail;
   switch (act) {
     case "reload": return load();
-    case "back": return history.length > 1 ? history.back() : go("#/biblioteca");
+    case "back": return trail.length ? history.back() : go("#/biblioteca");
     case "analyze-unknown": return analyzeUnknown();
     case "decide": {
       const cur = state.decisions.get(el.dataset.key);
@@ -934,7 +1046,7 @@ document.addEventListener("click", async (e) => {
       if (await confirmDelete(keys.map(byKey))) { state.dupKeep = {}; go("#/inicio"); await deleteKeys(keys); }
       return;
     }
-    case "filter": state.filter = el.dataset.f; return render();
+    case "filter": state.filter = el.dataset.f; return transition(render, "fade");
     case "selecting": state.selecting = !state.selecting; state.selected.clear(); return render();
     case "toggle-sel": {
       const k = el.dataset.key;
@@ -953,7 +1065,7 @@ document.addEventListener("click", async (e) => {
     case "files": d.showFiles = !d.showFiles; return render();
     case "manual": {
       const it = byKey(d.key);
-      try { await api(`/api/items/${it.kind}/${it.id}/audio_status`, { status: el.dataset.s || null }, "PUT"); await load(); }
+      try { await api(`/api/items/${it.kind}/${it.id}/audio_status`, { status: el.dataset.s || null }, "PUT"); await load({ fresh: false }); }
       catch (err) { showError(err.message); }
       return;
     }
@@ -963,7 +1075,6 @@ document.addEventListener("click", async (e) => {
       return;
     }
     case "change-token": return changeToken();
-    case "filter-expiring": state.filter = "expiring"; return;
     case "control": {
       const it = byKey(el.dataset.key);
       const done = { reannounce: "Reanunciado: TorBox buscará fuentes de nuevo.", pause: "Pausado.", resume: "Reanudado." }[el.dataset.op];
@@ -996,7 +1107,7 @@ document.addEventListener("click", async (e) => {
 });
 document.addEventListener("change", (e) => {
   const el = e.target;
-  if (el.dataset.act === "sort") { prefs.sort = el.value; $("#lib-list").innerHTML = libraryList(); }
+  if (el.dataset.act === "sort") { prefs.sort = el.value; transition(() => render(), "fade"); }
   if (el.dataset.act === "alert-on") { prefs.alertOn = el.checked; render(); }
   if (el.dataset.act === "pos" && state.detail) {
     state.detail.position = Number(el.value) / 100;
@@ -1015,5 +1126,6 @@ document.addEventListener("keydown", (e) => {
   render();
   await load();
   const r = route();
+  if (r.name === "biblioteca" && r.args[0] === "caduca") { state.filter = "expiring"; render(); }
   if (r.name === "item") { openDetail(`${r.args[0]}:${r.args[1]}`); render(); }
 })();

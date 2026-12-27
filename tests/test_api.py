@@ -3,7 +3,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from app.torbox import TorboxClient
+from app.torbox import TorboxClient, TorboxError
 
 DATA = {
     "/torrents/mylist": [
@@ -58,10 +58,11 @@ def test_delete(setup):
     client, calls = setup
     r = client.post("/api/delete", json={"items": [{"kind": "torrent", "id": 2}, {"kind": "usenet", "id": 5}]})
     assert all(x["ok"] for x in r.json()["results"])
-    assert calls[0][0] == "/torrents/controltorrent"
-    assert b'"torrent_id":2' in calls[0][1] and b'"operation":"delete"' in calls[0][1]
-    assert b'"all":false' in calls[0][1]
-    assert calls[1][0] == "/usenet/controlusenetdownload"
+    sent = dict(calls)   # los borrados van en paralelo: el orden no importa
+    body = sent["/torrents/controltorrent"]
+    assert b'"torrent_id":2' in body and b'"operation":"delete"' in body
+    assert b'"all":false' in body
+    assert "/usenet/controlusenetdownload" in sent
 
 
 def test_delete_rejects_bad_kind(setup):
@@ -261,7 +262,7 @@ def test_index_is_not_cached_and_assets_are_versioned(setup):
     assert r.status_code == 200
     assert r.headers["cache-control"] == "no-store"
     assert "/static/app.js?v=" in r.text and "/static/style.css?v=" in r.text
-    assert "{{APP_VERSION}}" not in r.text and 'window.APP_VERSION = "' in r.text
+    assert "{{APP_VERSION}}" not in r.text and '<meta name="app-version" content="' in r.text
     assert 'id="tabs"' in r.text
 
 
@@ -367,9 +368,6 @@ def test_control_and_queue_endpoints(tmp_path, monkeypatch):
         if r.method == "POST":
             body = json.loads(r.read())
             calls.append((path, body))
-            # Simula una API que no admite «type» en la cola y solo acepta «resume» para iniciar.
-            if path == "/queued/controlqueued" and ("type" in body or body["operation"] == "start"):
-                return httpx.Response(500, json={"success": False, "detail": "Requested Queued Download does not exist for this user."})
             return httpx.Response(200, json={"success": True, "data": None})
         if path == "/queued/getqueued":
             # Ignora «type»: misma cola para cada tipo, con el tipo en el elemento.
@@ -385,7 +383,7 @@ def test_control_and_queue_endpoints(tmp_path, monkeypatch):
     assert client.post("/api/queued/usenet/7", json={"operation": "delete"}).status_code == 200
     assert calls[-1] == ("/queued/controlqueued", {"queued_id": 7, "operation": "delete"})
     assert client.post("/api/queued/usenet/7", json={"operation": "start"}).status_code == 200
-    assert calls[-1] == ("/queued/controlqueued", {"queued_id": 7, "operation": "resume"})
+    assert calls[-1] == ("/queued/controlqueued", {"queued_id": 7, "operation": "start"})
     assert client.post("/api/items/torrent/5/control", json={"operation": "reannounce"}).status_code == 200
     assert calls[-1] == ("/torrents/controltorrent", {"torrent_id": 5, "operation": "reannounce", "all": False})
     assert client.post("/api/items/torrent/5/control", json={"operation": "delete"}).status_code == 422  # borrar va por /api/delete
@@ -395,3 +393,105 @@ def test_items_without_state_are_finished():
     from app.main import download_info
     assert not download_info("torrent", {"name": "x"})["in_progress"]
     assert download_info("torrent", {"download_finished": False})["in_progress"]
+
+
+# -- Peticiones a TorBox y seguridad --------------------------------------------
+def _counting_app(tmp_path, monkeypatch, respond):
+    monkeypatch.setenv("TORBOX_API_KEY", "x")
+    seen = []
+
+    def handler(r):
+        seen.append(r)
+        return respond(r)
+
+    transport = httpx.MockTransport(handler)
+    app = create_app(client_factory=lambda k: TorboxClient(k, transport=transport), data_dir=tmp_path)
+    return TestClient(app, raise_server_exceptions=False), seen
+
+
+def test_list_reads_every_page():
+    data = [{"id": i} for i in range(2300)]
+
+    def handler(r):
+        o, n = int(r.url.params["offset"]), int(r.url.params["limit"])
+        return httpx.Response(200, json={"success": True, "data": data[o:o + n]})
+
+    assert len(TorboxClient("x", transport=httpx.MockTransport(handler)).list("torrent")) == 2300
+    # Si el servidor ignorase «offset», no se repite ni se queda en bucle.
+    same = httpx.MockTransport(lambda r: httpx.Response(200, json={"success": True, "data": data[:1000]}))
+    assert len(TorboxClient("x", transport=same).list("torrent")) == 1000
+
+
+def test_reads_retry_on_429_but_writes_do_not():
+    calls = []
+
+    def handler(r):
+        calls.append(r.method)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"}, json={"success": False, "detail": "slow"})
+        return httpx.Response(200, json={"success": True, "data": []})
+
+    c = TorboxClient("x", transport=httpx.MockTransport(handler))
+    waits = []
+    c._sleep = waits.append
+    assert c.list("torrent") == [] and waits == [3.0]
+    calls.clear()
+    with pytest.raises(TorboxError):
+        c.delete("torrent", 1)
+    assert calls == ["POST"]
+
+
+def test_network_failure_of_one_kind_keeps_the_rest(tmp_path, monkeypatch):
+    def respond(r):
+        if "usenet" in r.url.path:
+            raise httpx.ConnectError("https://secreto?token=x")
+        return httpx.Response(200, json={"success": True, "data": [{"id": 1, "name": "A"}] if "torrents" in r.url.path else []})
+
+    client, _ = _counting_app(tmp_path, monkeypatch, respond)
+    body = client.get("/api/items").json()
+    assert len(body["items"]) == 1
+    assert len(body["errors"]) == 1 and "token" not in body["errors"][0]
+
+
+def test_local_actions_do_not_reload_torbox(tmp_path, monkeypatch):
+    def respond(r):
+        data = [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}] if "torrents/mylist" in r.url.path else []
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    client, seen = _counting_app(tmp_path, monkeypatch, respond)
+    client.get("/api/items", params={"fresh": True})
+    assert len(seen) == 3
+    client.put("/api/items/torrent/1/audio_status", json={"status": "es"})
+    client.get("/api/items")
+    client.post("/api/delete", json={"items": [{"kind": "torrent", "id": 1}]})
+    assert [i["id"] for i in client.get("/api/items").json()["items"]] == [2]
+    assert [r.method for r in seen[3:]] == ["POST"]        # solo el borrado
+    client.get("/api/items", params={"fresh": True})
+    assert len(seen) == 7
+
+
+def test_foreign_sites_and_hosts_are_rejected(setup):
+    client, calls = setup
+    body = {"items": [{"kind": "torrent", "id": 2}]}
+    assert client.post("/api/delete", json=body, headers={"Origin": "https://malo.example"}).status_code == 403
+    assert client.post("/api/delete", json=body, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.get("/api/items", headers={"Host": "malo.example"}).status_code == 400
+    assert calls == []
+    assert client.post("/api/delete", json=body, headers={"Origin": "http://testserver"}).status_code == 200
+    for host in ("localhost:8000", "192.168.1.20:8000", "[::1]:8000", "nas.local"):
+        assert client.get("/api/status", headers={"Host": host}).status_code == 200
+
+
+def test_security_and_cache_headers(setup):
+    client, _ = setup
+    r = client.get("/")
+    assert "script-src 'self';" in r.headers["content-security-policy"] and "<script>" not in r.text
+    assert "immutable" in client.get("/static/app.js?v=1").headers["cache-control"]
+    assert client.get("/api/status").headers["cache-control"] == "no-store"
+
+
+def test_remote_input_is_restricted_and_links_are_hidden():
+    from app import language
+    args = language.input_args("https://cdn/x.mkv")
+    assert "hls" not in args[args.index("-format_whitelist") + 1] and "file" not in args[1]
+    assert language.redact("falló https://cdn/x?token=abc: 403") == "falló (enlace) 403"

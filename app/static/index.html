@@ -4,15 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
+  <meta name="app-version" content="{{APP_VERSION}}">
   <title>Controltorbox</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <div class="shell">
-    <main id="view" aria-live="polite"></main>
+    <main id="view"></main>
   </div>
 
   <nav id="tabs" class="tabs hidden" aria-label="Secciones">
+    <span class="brand">Controltorbox</span>
     <a href="#/inicio" data-tab="inicio">
       <span class="pill"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg></span>
       <span>Inicio</span>
@@ -21,17 +23,20 @@
       <span class="pill"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><path d="M8 4v5"/><path d="M16 4v5"/></svg></span>
       <span>Biblioteca</span>
     </a>
+    <a href="#/descargas" data-tab="descargas">
+      <span class="pill"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg><b id="dl-count" class="count hidden"></b></span>
+      <span>Descargas</span>
+    </a>
     <a href="#/ajustes" data-tab="ajustes">
       <span class="pill"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></span>
       <span>Ajustes</span>
     </a>
   </nav>
 
-  <div id="toast" class="toast hidden" role="status"></div>
+  <div id="toast" class="toast" role="status"></div>
   <dialog id="dialog"><form method="dialog" id="dialog-form"></form></dialog>
   <audio id="audio" class="hidden"></audio>
 
-  <script>window.APP_VERSION = "{{APP_VERSION}}";</script>
   <script src="/static/app.js"></script>
 </body>
 </html>
