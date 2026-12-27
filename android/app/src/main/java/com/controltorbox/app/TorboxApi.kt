@@ -1,6 +1,10 @@
 package com.controltorbox.app
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -29,47 +33,76 @@ class TorboxApi(
 
     private fun url(path: String) = base.resolve(path) ?: throw TorboxException("URL no válida: $path")
 
-    private fun execute(request: Request): Any? {
-        val resp = try {
-            http.newCall(request.newBuilder().header("Authorization", "Bearer $token").build()).execute()
-        } catch (e: IOException) {
-            throw TorboxException("No se pudo contactar con TorBox: ${e.message}")
-        }
-        resp.use {
-            val body = it.body?.string().orEmpty()
+    /**
+     * Ejecuta la petición y devuelve «data». Solo las lecturas se reintentan si TorBox pide
+     * esperar (429/503): repetir una operación como borrar no es seguro.
+     */
+    private suspend fun execute(request: Request): Any? {
+        val attempts = if (request.method == "GET") 3 else 1
+        for (attempt in 1..attempts) {
+            val (code, body, retryAfter) = try {
+                http.newCall(request.newBuilder().header("Authorization", "Bearer $token").build()).execute().use {
+                    Triple(it.code, it.body?.string().orEmpty(), it.header("Retry-After"))
+                }
+            } catch (e: IOException) {
+                throw TorboxException("No se pudo contactar con TorBox: ${e.message}")
+            }
+            if ((code == 429 || code == 503) && attempt < attempts) {
+                delay(retryWaitMs(retryAfter, attempt))
+                continue
+            }
             val json = try {
                 JSONObject(body)
             } catch (e: Exception) {
-                throw TorboxException("Respuesta no válida de TorBox (HTTP ${it.code})")
+                throw TorboxException("Respuesta no válida de TorBox (HTTP $code)")
             }
-            if (!it.isSuccessful || !json.optBoolean("success", false)) {
+            if (code !in 200..299 || !json.optBoolean("success", false)) {
                 val detail = json.optString("detail").ifBlank { json.optString("error") }.ifBlank { body.take(200) }
-                throw TorboxException("TorBox: $detail (HTTP ${it.code})")
+                throw TorboxException("TorBox: $detail (HTTP $code)")
             }
             return if (json.isNull("data")) null else json.get("data")
         }
+        throw TorboxException("TorBox está saturado. Prueba en un momento.")
     }
 
-    suspend fun list(kind: Kind): List<TorboxItem> = withContext(Dispatchers.IO) {
-        val u = url(kind.listPath).newBuilder().addQueryParameter("bypass_cache", "true").build()
-        val data = execute(Request.Builder().url(u).get().build())
-        val arr = data as? JSONArray ?: return@withContext emptyList()
-        (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseItem(kind, it) } }
-    }
-
-    /** Lista todo; si un tipo falla pero otros no, devuelve lo que haya y los errores. */
-    suspend fun listAll(): Pair<List<TorboxItem>, List<String>> {
-        val items = mutableListOf<TorboxItem>()
-        val errors = mutableListOf<String>()
-        for (k in Kind.entries) {
-            try {
-                items += list(k)
-            } catch (e: TorboxException) {
-                errors += "${k.label}: ${e.message}"
-            }
+    /** Recorre todas las páginas: TorBox devuelve como mucho 1000 elementos por petición. */
+    private suspend fun listPages(path: String, type: String? = null): List<JSONObject> = withContext(Dispatchers.IO) {
+        val out = LinkedHashMap<Long, JSONObject>()
+        for (page in 0 until MAX_PAGES) {
+            val u = url(path).newBuilder().apply { type?.let { addQueryParameter("type", it) } }
+                .addQueryParameter("bypass_cache", "true")
+                .addQueryParameter("limit", PAGE_SIZE.toString())
+                .addQueryParameter("offset", (page * PAGE_SIZE).toString())
+                .build()
+            val arr = execute(Request.Builder().url(u).get().build()) as? JSONArray ?: break
+            val before = out.size
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { out.putIfAbsent(it.optLong("id"), it) }
+            // Sin elementos nuevos: el servidor ignora «offset».
+            if (arr.length() < PAGE_SIZE || out.size == before) break
         }
+        out.values.toList()
+    }
+
+    suspend fun list(kind: Kind): List<TorboxItem> {
+        val raw = listPages(kind.listPath)
+        return withContext(Dispatchers.Default) { raw.map { parseItem(kind, it) } }
+    }
+
+    /** Lista los tres tipos a la vez; si uno falla pero otros no, devuelve lo que haya y los errores. */
+    suspend fun listAll(): Pair<List<TorboxItem>, List<String>> = coroutineScope {
+        val results = Kind.entries.map { k ->
+            async {
+                try {
+                    list(k) to null
+                } catch (e: TorboxException) {
+                    emptyList<TorboxItem>() to "${k.label}: ${e.message}"
+                }
+            }
+        }.awaitAll()
+        val items = results.flatMap { it.first }
+        val errors = results.mapNotNull { it.second }
         if (items.isEmpty() && errors.isNotEmpty()) throw TorboxException(errors.joinToString("; "))
-        return items to errors
+        items to errors
     }
 
     suspend fun delete(kind: Kind, id: Long) = control(kind, id, "delete")
@@ -83,42 +116,20 @@ class TorboxApi(
     }
 
     /** Cola de TorBox para un tipo de descarga. */
-    suspend fun queued(kind: Kind): List<QueuedItem> = withContext(Dispatchers.IO) {
-        val u = url("queued/getqueued").newBuilder()
-            .addQueryParameter("type", kind.key).addQueryParameter("bypass_cache", "true").build()
-        val arr = execute(Request.Builder().url(u).get().build()) as? JSONArray ?: return@withContext emptyList()
-        (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseQueued(kind, it) } }
-    }
+    suspend fun queued(kind: Kind): List<QueuedItem> = listPages("queued/getqueued", kind.key).map { parseQueued(kind, it) }
 
     /** Cola de los tres tipos, sin repetidos (por si TorBox devuelve la misma cola para cada tipo). */
-    suspend fun queuedAll(): List<QueuedItem> =
-        Kind.entries.flatMap { k -> runCatching { queued(k) }.getOrDefault(emptyList()) }.distinctBy { it.kind to it.id }
+    suspend fun queuedAll(): List<QueuedItem> = coroutineScope {
+        Kind.entries.map { k ->
+            async { try { queued(k) } catch (e: TorboxException) { emptyList() } }
+        }.awaitAll().flatten().distinctBy { it.kind to it.id }
+    }
 
-    /**
-     * Iniciar («start») o borrar («delete») algo de la cola.
-     *
-     * La API no documenta el formato exacto. Se envía primero lo mismo que una CLI de TorBox
-     * que funciona con la API real ({queued_id, operation}); si TorBox no lo acepta, se prueba
-     * añadiendo el tipo, y para iniciar también «resume» (la CLI lo llama así).
-     */
+    /** Iniciar («start») o borrar («delete») algo de la cola (formato del SDK oficial de TorBox). */
     suspend fun controlQueued(item: QueuedItem, operation: String): Unit = withContext(Dispatchers.IO) {
-        val ops = if (operation == "start") listOf("start", "resume") else listOf(operation)
-        val bodies = ops.flatMap { op ->
-            listOf(
-                JSONObject().put("queued_id", item.id).put("operation", op),
-                JSONObject().put("queued_id", item.id).put("operation", op).put("type", item.kind.key),
-            )
-        }
-        var last: TorboxException? = null
-        for (b in bodies) {
-            try {
-                execute(Request.Builder().url(url("queued/controlqueued")).post(b.toString().toRequestBody(JSON)).build())
-                return@withContext
-            } catch (e: TorboxException) {
-                last = e
-            }
-        }
-        throw last ?: TorboxException("TorBox no aceptó la operación sobre la cola.")
+        val body = JSONObject().put("queued_id", item.id).put("operation", operation).toString()
+        execute(Request.Builder().url(url("queued/controlqueued")).post(body.toRequestBody(JSON)).build())
+        Unit
     }
 
     /** Plan de la cuenta y, si TorBox lo indica, su límite de almacenamiento. */
@@ -143,6 +154,13 @@ class TorboxApi(
 
     companion object {
         const val DEFAULT_BASE_URL = "https://api.torbox.app/v1/api/"
+        const val PAGE_SIZE = 1000
+        private const val MAX_PAGES = 50
+
+        /** Lo que diga «Retry-After» o, si no, 1 s, 2 s… (10 s como mucho). */
+        fun retryWaitMs(header: String?, attempt: Int): Long =
+            ((header?.trim()?.toDoubleOrNull() ?: attempt.toDouble()) * 1000).toLong().coerceIn(0, 10_000)
+
         private val JSON = "application/json".toMediaType()
         private val defaultClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

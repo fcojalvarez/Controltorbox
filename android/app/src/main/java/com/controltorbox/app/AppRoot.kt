@@ -1,16 +1,29 @@
 package com.controltorbox.app
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -19,6 +32,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,13 +49,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,13 +71,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
-enum class Tab(val label: String) { HOME("Inicio"), LIBRARY("Biblioteca"), SETTINGS("Ajustes") }
+enum class Tab(val label: String) { HOME("Inicio"), LIBRARY("Biblioteca"), DOWNLOADS("Descargas"), SETTINGS("Ajustes") }
 
 /** Pantallas que se abren encima de las pestañas. */
 sealed interface Route {
     data object Review : Route
     data object Dups : Route
-    data object Downloads : Route
     data class Detail(val key: String) : Route
 }
 
@@ -86,40 +103,35 @@ fun AppRoot(vm: MainViewModel, state: UiState, nav: Nav = remember { Nav() }, on
     BackHandler(enabled = nav.stack.isNotEmpty()) { nav.back() }
     BackHandler(enabled = nav.stack.isEmpty() && nav.tab != Tab.HOME) { nav.goTab(Tab.HOME) }
 
-    val top = nav.top
-    Scaffold(
-        containerColor = C.c.bg,
-        // Cada pantalla gestiona la barra de estado; la de navegación la gestiona la barra inferior.
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            if (top == null) {
-                Column {
-                    if (state.showUpdateDock) UpdateDock(state, onInstall = vm::installUpdate, onClose = vm::dismissUpdate)
-                    BottomNav(nav)
+    // Cada pantalla recuerda su posición mientras siga en la pila; al cerrarla se olvida.
+    val saved = rememberSaveableStateHolder()
+    val layer = Layer(nav.stack.size, nav.top)
+    Box(Modifier.fillMaxSize().background(C.c.bg)) {
+        AnimatedContent(
+            layer, label = "pantalla",
+            transitionSpec = {
+                val open = targetState.depth >= initialState.depth
+                if (open) {
+                    (slideInHorizontally(tween(300)) { it / 4 } + fadeIn(tween(220))) togetherWith
+                        (slideOutHorizontally(tween(300)) { -it / 12 } + fadeOut(tween(160)))
+                } else {
+                    ((slideInHorizontally(tween(260)) { -it / 12 } + fadeIn(tween(220))) togetherWith
+                        (slideOutHorizontally(tween(260)) { it / 4 } + fadeOut(tween(160)))).apply { targetContentZIndex = -1f }
                 }
+            },
+        ) { target ->
+            saved.SaveableStateProvider(target.key) {
+                if (target.route == null) TabsLayer(vm, state, nav) else RouteScreen(vm, state, nav, target)
             }
-        },
-    ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).background(C.c.bg)) {
-            when (top) {
-                null -> when (nav.tab) {
-                    Tab.HOME -> HomeScreen(vm, state, nav)
-                    Tab.LIBRARY -> LibraryScreen(vm, state, nav)
-                    Tab.SETTINGS -> SettingsScreen(vm, state)
-                }
-                Route.Review -> ReviewScreen(vm, state, nav)
-                Route.Dups -> DuplicatesScreen(vm, state, nav)
-                Route.Downloads -> DownloadsScreen(vm, state, nav)
-                is Route.Detail -> {
-                    val row = state.row(top.key)
-                    if (row == null) LaunchedEffect(top) { nav.back() } else DetailScreen(vm, row, nav)
-                }
-            }
-            if (state.loading || state.analyzing != null) {
-                LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
+            DisposableEffect(target) {
+                // Al terminar la animación de salida: si ya no está en la pila, se olvida.
+                onDispose { if (target.route != null && nav.stack.getOrNull(target.depth - 1) != target.route) saved.removeState(target.key) }
             }
         }
+        AnimatedVisibility(
+            state.loading && nav.top != null, Modifier.align(Alignment.TopCenter).statusBarsPadding(), enter = fadeIn(), exit = fadeOut(),
+        ) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 84.dp))
     }
 
     state.error?.let { err ->
@@ -132,18 +144,93 @@ fun AppRoot(vm: MainViewModel, state: UiState, nav: Nav = remember { Nav() }, on
     }
 }
 
+/** Lo que se ve: una pantalla abierta a cierta profundidad, o las pestañas (route = null). */
+private data class Layer(val depth: Int, val route: Route?) {
+    val key: String get() = "$depth:" + when (route) {
+        null -> "tabs"
+        Route.Review -> "review"
+        Route.Dups -> "dups"
+        is Route.Detail -> route.key
+    }
+}
+
+/** Las cuatro pestañas con la barra de navegación. */
 @Composable
-private fun BottomNav(nav: Nav) {
+private fun TabsLayer(vm: MainViewModel, state: UiState, nav: Nav) {
+    val saved = rememberSaveableStateHolder()
+    Scaffold(
+        containerColor = C.c.bg,
+        // Cada pantalla gestiona la barra de estado; la de navegación la gestiona la barra inferior.
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        bottomBar = {
+            Column {
+                AnimatedVisibility(state.showUpdateDock, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                    UpdateDock(state, onInstall = vm::installUpdate, onClose = vm::dismissUpdate)
+                }
+                BottomNav(nav, active = state.downloading.size + state.queued.size)
+            }
+        },
+    ) { padding ->
+        // Hasta la primera lista se ve la silueta; «Ajustes» no la necesita.
+        AnimatedContent(
+            nav.tab to (state.loaded || nav.tab == Tab.SETTINGS), modifier = Modifier.fillMaxSize().padding(padding), label = "pestaña",
+            transitionSpec = {
+                (fadeIn(tween(220, delayMillis = 60)) + scaleIn(tween(260, delayMillis = 60), initialScale = 0.98f)) togetherWith fadeOut(tween(90))
+            },
+        ) { (tab, ready) ->
+            if (!ready) LoadingSkeleton(if (tab == Tab.HOME) "Tu TorBox" else tab.label)
+            else saved.SaveableStateProvider(tab.name) {
+                when (tab) {
+                    Tab.HOME -> HomeScreen(vm, state, nav)
+                    Tab.LIBRARY -> LibraryScreen(vm, state, nav)
+                    Tab.DOWNLOADS -> DownloadsScreen(vm, state, nav)
+                    Tab.SETTINGS -> SettingsScreen(vm, state)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RouteScreen(vm: MainViewModel, state: UiState, nav: Nav, layer: Layer) {
+    // Desde una notificación se llega aquí antes de tener la lista.
+    if (!state.loaded) {
+        LoadingSkeleton("Cargando…")
+        return
+    }
+    when (val route = layer.route) {
+        Route.Review -> ReviewScreen(vm, state, nav)
+        Route.Dups -> DuplicatesScreen(vm, state, nav)
+        is Route.Detail -> {
+            val row = state.row(route.key)
+            // Si se borra, se sigue viendo lo último mientras la pantalla se cierra.
+            var last by remember { mutableStateOf(row) }
+            if (row != null) SideEffect { last = row }
+            else LaunchedEffect(Unit) { if (nav.stack.size == layer.depth && nav.top == route) nav.back() }
+            (row ?: last)?.let { DetailScreen(vm, it, nav) }
+        }
+        null -> {}
+    }
+}
+
+@Composable
+private fun BottomNav(nav: Nav, active: Int) {
     val c = C.c
     Column {
         HorizontalDivider(color = c.border)
         NavigationBar(containerColor = c.surface, tonalElevation = 0.dp) {
             Tab.entries.forEach { t ->
-                val icon = when (t) { Tab.HOME -> Ic.Home; Tab.LIBRARY -> Ic.Library; Tab.SETTINGS -> Ic.Settings }
+                val icon = when (t) { Tab.HOME -> Ic.Home; Tab.LIBRARY -> Ic.Library; Tab.DOWNLOADS -> Ic.Download; Tab.SETTINGS -> Ic.Settings }
                 NavigationBarItem(
                     selected = nav.tab == t,
                     onClick = { nav.goTab(t) },
-                    icon = { Icon(icon, null, modifier = Modifier.size(22.dp)) },
+                    icon = {
+                        BadgedBox(badge = {
+                            if (t == Tab.DOWNLOADS && active > 0) {
+                                Badge(Modifier.offset(x = 6.dp, y = (-3).dp), containerColor = c.accent, contentColor = c.onAccent) { Text(if (active > 99) "99+" else "$active") }
+                            }
+                        }) { Icon(icon, null, modifier = Modifier.size(22.dp)) }
+                    },
                     label = { Text(t.label, fontSize = 12.sp, fontWeight = if (nav.tab == t) FontWeight.SemiBold else FontWeight.Medium) },
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = c.accentDark, selectedTextColor = c.accentDark, indicatorColor = c.accentSoft,

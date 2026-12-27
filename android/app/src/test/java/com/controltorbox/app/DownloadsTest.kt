@@ -97,8 +97,7 @@ class DownloadsTest {
                 val path = request.requestUrl!!.encodedPath.removePrefix("/v1/api/")
                 if (path == "queued/controlqueued") {
                     val b = JSONObject(request.body.peek().readUtf8())
-                    // Simula una API que solo acepta «resume» para iniciar y no admite el campo «type».
-                    val ok = !b.has("type") && b.getString("operation") in setOf("delete", "resume")
+                    val ok = b.length() == 2 && b.getString("operation") in setOf("delete", "start")
                     return if (ok) MockResponse().setBody("""{"success":true,"data":null}""")
                     else MockResponse().setResponseCode(500).setBody("""{"success":false,"detail":"Requested Queued Download does not exist for this user."}""")
                 }
@@ -124,8 +123,8 @@ class DownloadsTest {
             assertEquals("delete", del.getString("operation"))
             assertFalse(del.has("type"))                    // como la CLI: sin «type» ni «all»
             assertFalse(del.has("all"))
-            api.controlQueued(q, "start")                   // «start» falla → se reintenta con «resume»
-            assertEquals("resume", JSONObject(requests.last().body.readUtf8()).getString("operation"))
+            api.controlQueued(q, "start")                   
+            assertEquals("start", JSONObject(requests.last().body.readUtf8()).getString("operation"))
             api.control(Kind.TORRENT, 5, "reannounce")
             val r = requests.last()
             assertEquals("/v1/api/torrents/controltorrent", r.requestUrl!!.encodedPath)

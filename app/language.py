@@ -256,15 +256,36 @@ def parse_ffmpeg_info(text: str) -> dict:
     return {"duration": duration, "tracks": tracks}
 
 
+def input_args(url: str) -> list[str]:
+    """Opciones de entrada seguras para un archivo remoto.
+
+    El contenido viene de descargas de terceros: un «vídeo» puede ser en realidad una
+    lista de reproducción que haga a ffmpeg abrir otras direcciones o archivos del equipo.
+    Solo se admiten contenedores de vídeo reales y protocolos web.
+    """
+    if not url.lower().startswith(("http://", "https://")):
+        return ["-i", url]
+    return [
+        "-protocol_whitelist", "http,https,httpproxy,tcp,tls,crypto",
+        "-format_whitelist", "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,mpegvideo,asf,flv,ogg,rm",
+        "-i", url,
+    ]
+
+
+def redact(text: str) -> str:
+    """Quita las URL de un mensaje: los enlaces de descarga dan acceso al archivo."""
+    return re.sub(r"https?://\S+", "(enlace)", text)
+
+
 def probe_media_ffmpeg(url: str, ffmpeg: str = "ffmpeg", timeout: int = 60) -> dict:
     """Lee las pistas con `ffmpeg -i` (sale con error a propósito: no hay salida)."""
     proc = subprocess.run(
-        [ffmpeg, "-hide_banner", "-nostdin", "-i", url],
+        [ffmpeg, "-hide_banner", "-nostdin", *input_args(url)],
         capture_output=True, timeout=timeout,
     )
     text = proc.stderr.decode("utf-8", "replace")
     if "Input #0" not in text:
-        raise RuntimeError(text.strip()[-400:] or "ffmpeg no pudo abrir el archivo")
+        raise RuntimeError(redact(text.strip())[-400:] or "ffmpeg no pudo abrir el archivo")
     return parse_ffmpeg_info(text)
 
 
@@ -295,11 +316,11 @@ def probe_media(url: str, ffprobe: str = "ffprobe", timeout: int = 60) -> dict:
         ffprobe, "-v", "error",
         "-select_streams", "a",
         "-show_entries", "stream=index,codec_name,channels:stream_tags=language,title:format=duration",
-        "-of", "json", url,
+        "-of", "json", *input_args(url),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or "ffprobe falló")
+        raise RuntimeError(redact(proc.stderr.strip()) or "ffprobe falló")
     data = json.loads(proc.stdout or "{}")
     tracks = []
     for n, stream in enumerate(data.get("streams", [])):
@@ -339,7 +360,7 @@ def extract_audio_clip(
     """
     base = [
         ffmpeg, "-v", "error", "-nostdin",
-        "-ss", f"{max(0.0, start):.2f}", "-i", url,
+        "-ss", f"{max(0.0, start):.2f}", *input_args(url),
         "-map", f"0:a:{int(track)}", "-t", f"{duration:.2f}",
         "-vn", "-sn", "-ac", "2",
     ]
@@ -355,4 +376,4 @@ def extract_audio_clip(
         last_err = proc.stderr.decode("utf-8", "replace").strip()
         if "libmp3lame" not in last_err and "Unknown encoder" not in last_err:
             break  # el problema no es el codificador: no tiene sentido reintentar
-    raise RuntimeError(last_err[-400:] or "ffmpeg no devolvió audio")
+    raise RuntimeError(redact(last_err)[-400:] or "ffmpeg no devolvió audio")

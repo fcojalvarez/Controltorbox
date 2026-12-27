@@ -1,14 +1,18 @@
 package com.controltorbox.app
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,18 +20,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
@@ -37,107 +41,73 @@ import androidx.compose.ui.unit.sp
 @Composable
 fun HomeScreen(vm: MainViewModel, state: UiState, nav: Nav) {
     val c = C.c
-    Column(
-        Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 12.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Controltorbox", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.muted)
-                Text("Tu TorBox", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = c.text)
-            }
-            IconButton(onClick = vm::refresh, modifier = Modifier.clip(RoundedCornerShape(22.dp)).background(c.surface)) {
-                Icon(Ic.Refresh, "Recargar", tint = c.text, modifier = Modifier.size(20.dp))
-            }
-        }
+    val review = state.reviewRows
+    val sure = state.noEsCount
+    val unknown = state.unknownRows.size
+    val groups = state.duplicateGroups
+    val expiring = state.expiringRows
+    RefreshBox(vm, state) {
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 12.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            TabHeader("Tu TorBox", state.loading, vm::refresh)
+            StorageCard(state)
 
-        StorageCard(state)
+            // Un único siguiente paso: lo más seguro de borrar primero.
+            when {
+                sure > 0 -> "Revisar lo que no tiene español" to Route.Review
+                groups.isNotEmpty() -> "Revisar duplicados" to Route.Dups
+                review.isNotEmpty() -> "Revisar los que faltan" to Route.Review
+                else -> null
+            }?.let { (label, route) -> PillButton(label, { nav.open(route) }, height = 52.dp, modifier = Modifier.fillMaxWidth()) }
 
-        if (state.downloading.isNotEmpty() || state.queued.isNotEmpty()) {
-            val stalled = state.stalledCount
-            val active = state.downloading.size - stalled
-            TaskCard(
-                icon = Ic.Download, tint = if (stalled > 0) c.orange else c.accent, tileBg = if (stalled > 0) c.orangeSoft else c.accentSoft,
-                title = "Descargas",
-                subtitle = listOfNotNull(
-                    if (active > 0) "$active descargando" else null,
-                    if (stalled > 0) "$stalled atascada${if (stalled > 1) "s" else ""}" else null,
-                    if (state.queued.isNotEmpty()) "${state.queued.size} en cola" else null,
-                ).joinToString(" · "),
-                action = "Ver", actionColor = if (stalled > 0) c.orange else c.accent, enabled = true,
-                onClick = { nav.open(Route.Downloads) },
-            )
-        }
-
-        Column {
-            SectionTitle("Para limpiar")
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val review = state.reviewRows
-                val unknown = state.unknownRows.size
-                TaskCard(
-                    icon = Ic.NoAudio, tint = c.orange, tileBg = c.orangeSoft,
-                    title = "Sin audio en español",
-                    subtitle = if (review.isEmpty()) "Todo revisado" else {
-                        val sure = state.noEsCount
-                        val parts = listOfNotNull(
-                            if (sure > 0) "$sure seguro${if (sure > 1) "s" else ""}" else null,
-                            if (unknown > 0) "$unknown por comprobar" else null,
-                        )
-                        parts.joinToString(" + ") + " · hasta ${Format.size(review.sumOf { it.size })}"
+            TileRow {
+                Tile(
+                    label = "Por revisar", value = review.size, icon = Ic.NoAudio, tint = c.orange, tileBg = c.orangeSoft,
+                    sub = when {
+                        review.isEmpty() -> "Todo revisado"
+                        sure > 0 -> "$sure sin español · ${Format.size(review.filter { it.status == AudioStatus.NO_ES }.sumOf { it.size })}"
+                        else -> "Idioma por confirmar"
                     },
-                    action = "Revisar", actionColor = c.orange, enabled = review.isNotEmpty(),
-                    onClick = { nav.open(Route.Review) },
+                    onClick = if (review.isEmpty()) null else ({ nav.open(Route.Review) }),
                 )
-                TaskCard(
-                    icon = Ic.Copy, tint = c.accent, tileBg = c.accentSoft,
-                    title = "Duplicados",
-                    subtitle = if (state.duplicateGroups.isEmpty()) "No hay títulos repetidos"
-                    else "${state.duplicateGroups.size} título${if (state.duplicateGroups.size > 1) "s" else ""} repetido${if (state.duplicateGroups.size > 1) "s" else ""} · libera ${Format.size(state.duplicateFreeable)}",
-                    action = "Revisar", actionColor = c.accent, enabled = state.duplicateGroups.isNotEmpty(),
-                    onClick = { nav.open(Route.Dups) },
+                Tile(
+                    label = "Duplicados", value = groups.size, icon = Ic.Copy, tint = c.accent, tileBg = c.accentSoft,
+                    sub = if (groups.isEmpty()) "Nada repetido" else "Libera ${Format.size(state.duplicateFreeable)}",
+                    onClick = if (groups.isEmpty()) null else ({ nav.open(Route.Dups) }),
                 )
-                val expiring = state.expiringRows
-                if (expiring.isNotEmpty()) {
-                    val first = expiring.first().item.expiresAtInstant
-                    TaskCard(
-                        icon = Ic.Clock, tint = c.orange, tileBg = c.orangeSoft,
-                        title = "Caduca pronto",
-                        subtitle = "${expiring.size} elemento${if (expiring.size > 1) "s" else ""}" +
-                            (first?.let { " · el primero ${Expiry.label(it)}" } ?: ""),
-                        action = "Ver", actionColor = c.orange, enabled = true,
-                        onClick = { vm.setFilter(LibraryFilter.EXPIRING); nav.goTab(Tab.LIBRARY) },
-                    )
-                }
-                AppCard(radius = 16.dp) {
-                    Row(Modifier.padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        IconTile(Ic.Wave, c.chipText, c.chip)
-                        Column(Modifier.weight(1f)) {
-                            Text("Idioma sin comprobar", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text)
-                            Text(
-                                state.analyzing ?: if (unknown == 0) "Todo comprobado" else "$unknown elemento${if (unknown > 1) "s" else ""} · el nombre no lo dice",
-                                fontSize = 13.sp, color = c.muted,
-                            )
-                        }
-                        if (unknown > 0) PillButton("Analizar", vm::analyzeUnknown, filled = false, enabled = state.analyzing == null, height = 36.dp)
-                    }
-                }
             }
-        }
+            TileRow {
+                Tile(
+                    label = "Sin comprobar", value = unknown, icon = Ic.Wave, tint = c.chipText, tileBg = c.chip, chevron = false,
+                    sub = state.analyzing ?: if (unknown == 0) "Todo comprobado" else "El nombre no lo dice",
+                    action = if (unknown > 0 && state.analyzing == null) "Analizar audio" else null,
+                    progress = state.analyzeProgress.takeIf { state.analyzing != null },
+                    onClick = if (unknown == 0 || state.analyzing != null) null else vm::analyzeUnknown,
+                )
+                Tile(
+                    label = "Caduca pronto", value = expiring.size, icon = Ic.Clock, tint = c.orange, tileBg = c.orangeSoft,
+                    sub = expiring.firstOrNull()?.item?.expiresAtInstant?.let { Expiry.label(it).replaceFirstChar { ch -> ch.uppercase() } } ?: "Nada cerca de caducar",
+                    onClick = if (expiring.isEmpty()) null else ({ vm.setFilter(LibraryFilter.EXPIRING); nav.goTab(Tab.LIBRARY) }),
+                )
+            }
 
-        val recent = state.recent
-        if (recent.isNotEmpty()) {
-            Column {
-                SectionTitle("Añadido hace poco")
-                AppCard(radius = 16.dp) {
-                    Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                        recent.forEachIndexed { i, r ->
-                            Box(Modifier.fillMaxWidth().clickable { nav.open(Route.Detail(r.key)) }) {
-                                ItemLine(
-                                    r, showIcon = false, trailingDup = false,
-                                    metaOverride = listOfNotNull(Dates.relative(r.createdAt), Format.size(r.size)).joinToString(" · "),
-                                )
+            val recent = state.recent
+            if (recent.isNotEmpty()) {
+                Column(Modifier.padding(top = 8.dp)) {
+                    SectionTitle("Añadido hace poco")
+                    AppCard(radius = 18.dp) {
+                        Column {
+                            recent.forEachIndexed { i, r ->
+                                Box(Modifier.fillMaxWidth().clickable { nav.open(Route.Detail(r.key)) }.padding(horizontal = 16.dp)) {
+                                    ItemLine(
+                                        r, trailingDup = false,
+                                        metaOverride = listOfNotNull(Dates.relative(r.createdAt), Format.size(r.size)).joinToString(" · "),
+                                    )
+                                }
+                                if (i < recent.lastIndex) HorizontalDivider(color = c.chip, modifier = Modifier.padding(horizontal = 16.dp))
                             }
-                            if (i < recent.lastIndex) HorizontalDivider(color = c.chip)
                         }
                     }
                 }
@@ -146,119 +116,99 @@ fun HomeScreen(vm: MainViewModel, state: UiState, nav: Nav) {
     }
 }
 
+/** Espacio ocupado: cuánto hay, hasta dónde llega y cuánto se puede liberar. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StorageCard(state: UiState) {
     val c = C.c
     val used = state.totalSize
+    val free = minOf(used, state.reclaimable)
     val account = state.accountLimit
     val alert = state.alertLimit
     // La barra llega hasta el límite de la cuenta; si no se conoce, hasta tu aviso.
-    val scale = maxOf(account ?: alert ?: used, used, 1L)
-    AppCard(radius = 20.dp) {
-        Column(Modifier.padding(18.dp)) {
+    val scale = maxOf(account ?: alert ?: used, used, 1L).toFloat()
+    val over = alert != null && used > alert
+    val small = @Composable { text: String, color: Color -> Text(text, fontSize = 13.sp, color = color) }
+
+    Surface(color = c.hero, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp)) {
             Row {
-                Text("Espacio ocupado", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.muted, modifier = Modifier.weight(1f))
-                state.planName?.let { Text("Plan $it", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.chipText) }
+                Box(Modifier.weight(1f)) { small("Espacio ocupado", Hero.muted) }
+                state.planName?.let { small("Plan $it", Hero.muted) }
             }
-            Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(top = 6.dp)) {
-                val (num, unit) = Format.size(used).split(" ").let { it[0] to it.getOrElse(1) { "" } }
-                Text(num, fontSize = 34.sp, fontWeight = FontWeight.Bold, color = c.text)
-                Text(" $unit", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.chipText, modifier = Modifier.padding(bottom = 6.dp))
-                Spacer(Modifier.weight(1f))
-                Text("${state.rows.size} elementos", fontSize = 13.sp, color = c.muted, modifier = Modifier.padding(bottom = 6.dp))
+            val (num, unit) = Format.size(used).split(" ").let { it[0] to it.getOrElse(1) { "" } }
+            Row(Modifier.padding(top = 2.dp)) {
+                Text(num, fontSize = 48.sp, fontWeight = FontWeight.Bold, color = Hero.text, modifier = Modifier.alignByBaseline())
+                Text(" $unit" + (account?.let { " de ${Format.size(it)}" } ?: ""), fontSize = 16.sp, color = Hero.muted, modifier = Modifier.alignByBaseline())
             }
 
-            val parts = listOf(Kind.TORRENT to c.accent, Kind.USENET to c.accent.copy(alpha = 0.55f), Kind.WEBDL to c.accent.copy(alpha = 0.3f))
-                .map { (k, col) -> Triple(k, col, state.sizeOf(k)) }.filter { it.third > 0 }
-            val over = alert != null && used > alert
-            LimitsBar(parts, scale, used, alert, account, over)
+            val fill = animatedFraction(used / scale)
+            val freeShare = animatedFraction(if (used > 0) free.toFloat() / used else 0f)
+            Canvas(Modifier.padding(top = 10.dp).fillMaxWidth().height(16.dp).clip(RoundedCornerShape(8.dp))) {
+                val w = size.width * fill.value
+                drawRect(c.heroTrack)
+                drawRect(Hero.fill, size = Size(w, size.height))
+                val f = w * freeShare.value
+                drawRect(Hero.free, topLeft = Offset(w - f, 0f), size = Size(f, size.height))
+                if (alert != null && alert < scale) {
+                    drawRect(Hero.text, topLeft = Offset(size.width * (alert / scale) - 1.5.dp.toPx(), 0f), size = Size(3.dp.toPx(), size.height))
+                }
+            }
 
-            Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                parts.forEach { (k, col, size) ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(8.dp).clip(RoundedCornerShape(4.dp)).background(col))
-                        Text("  ${k.label} ${Format.size(size)}", fontSize = 12.sp, color = c.chipText)
-                    }
+            FlowRow(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (alert != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.padding(end = 7.dp).size(width = 3.dp, height = 11.dp).background(Hero.text))
+                    small(if (over) "Has pasado tu límite de ${Format.size(alert)}" else "Tu límite: ${Format.size(alert)}", if (over) Hero.free else Hero.muted)
+                }
+                Kind.entries.forEach { k -> state.sizeOf(k).takeIf { it > 0 }?.let { small("${k.label} ${Format.size(it)}", Hero.muted) } }
+            }
+
+            if (free > 0) {
+                HorizontalDivider(color = c.heroTrack, modifier = Modifier.padding(vertical = 14.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(12.dp).background(Hero.free, RoundedCornerShape(4.dp)))
+                    Text("  Puedes liberar ", fontSize = 15.sp, color = Hero.text)
+                    Text(Format.size(free), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Hero.text)
                 }
             }
         }
     }
 }
 
-/**
- * Barra de espacio con los límites escritos dentro: el final es el límite de la cuenta
- * (o tu aviso si no se conoce) y una marca vertical señala tu aviso.
- */
+/** Dos fichas a la misma altura. */
 @Composable
-private fun LimitsBar(parts: List<Triple<Kind, Color, Long>>, scale: Long, used: Long, alert: Long?, account: Long?, over: Boolean) {
-    val c = C.c
-    val usedFraction = (used.toFloat() / scale).coerceIn(0f, 1f)
-    BoxWithConstraints(Modifier.padding(top = 14.dp).fillMaxWidth().height(24.dp).clip(RoundedCornerShape(8.dp)).background(c.chip)) {
-        val w = maxWidth
-        // Relleno por tipo de descarga.
-        Row(Modifier.fillMaxSize()) {
-            var filled = 0f
-            parts.forEach { (_, col, size) ->
-                val f = (size.toFloat() / scale).coerceIn(0f, 1f - filled)
-                if (f > 0.001f) {
-                    Box(Modifier.fillMaxHeight().weight(f).background(if (over) c.orange else col))
-                    filled += f
-                }
-            }
-            if (1f - filled > 0.001f) Spacer(Modifier.weight(1f - filled))
-        }
-        val endLabel = when {
-            account != null -> Format.size(account)
-            alert != null -> Format.size(alert)
-            else -> null
-        }
-        val endLabelWidth = endLabel?.let { (it.length * 6.2f + 16).dp } ?: 0.dp
-        endLabel?.let {
-            Text(
-                it, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
-                color = if (usedFraction > 0.97f) Color.White else c.chipText,
-                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 8.dp),
-            )
-        }
-        // Marca de tu aviso (solo si la barra llega hasta la cuenta).
-        if (account != null && alert != null && alert < scale) {
-            val x = w * (alert.toFloat() / scale)
-            Box(Modifier.offset(x = x - 1.dp).fillMaxHeight().width(2.dp).background(c.text))
-            val label = Format.size(alert)
-            val labelWidth = (label.length * 6.2f + 8).dp
-            // A la derecha de la marca si cabe antes de la etiqueta final; si no, a la izquierda.
-            // Si el relleno pasa de la marca, el texto empieza donde acaba el relleno para que se lea.
-            val rightStart = maxOf(x + 5.dp, w * usedFraction + 6.dp)
-            val labelX = if (w - rightStart - endLabelWidth >= labelWidth) rightStart else x - labelWidth - 1.dp
-            val onFill = (labelX + labelWidth / 2) < w * usedFraction
-            if (labelX >= 4.dp) {
-                Text(
-                    label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
-                    color = if (onFill) Color.White else c.text,
-                    modifier = Modifier.align(Alignment.CenterStart).offset(x = labelX),
-                )
-            }
-        }
-    }
-}
+private fun TileRow(content: @Composable RowScope.() -> Unit) =
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(12.dp), content = content)
 
 @Composable
-private fun TaskCard(
-    icon: ImageVector, tint: Color, tileBg: Color, title: String, subtitle: String,
-    action: String, actionColor: Color, enabled: Boolean, onClick: () -> Unit,
+private fun RowScope.Tile(
+    label: String, value: Int, icon: ImageVector, tint: Color, tileBg: Color, sub: String,
+    onClick: (() -> Unit)?, chevron: Boolean = true, action: String? = null, progress: Float? = null,
 ) {
     val c = C.c
-    AppCard(radius = 16.dp, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(enabled = enabled, onClick = onClick)) {
-        Row(Modifier.padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            IconTile(icon, tint, tileBg)
-            Column(Modifier.weight(1f)) {
-                Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text)
-                Text(subtitle, fontSize = 13.sp, color = c.muted)
+    val shape = RoundedCornerShape(20.dp)
+    val done = value == 0 && progress == null
+    AppCard(
+        radius = 20.dp,
+        modifier = Modifier.weight(1f).fillMaxHeight().then(if (onClick != null) Modifier.tappable(shape, onClick) else Modifier),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (done) IconTile(Ic.Check, c.green, c.greenSoft) else IconTile(icon, tint, tileBg)
+                Spacer(Modifier.weight(1f))
+                if (onClick != null && chevron) Icon(Ic.Chevron, null, tint = c.faint, modifier = Modifier.size(20.dp))
             }
-            if (enabled) {
-                Text(action, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = actionColor)
-                Icon(Ic.Chevron, null, tint = c.faint, modifier = Modifier.size(18.dp))
+            AnimatedCount(value, Modifier.padding(top = 6.dp))
+            Text(label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text)
+            Text(sub, fontSize = 13.sp, lineHeight = 18.sp, color = c.muted)
+            if (progress != null) {
+                val p = animatedFraction(progress)
+                LinearProgressIndicator(
+                    progress = { p.value }, modifier = Modifier.padding(top = 8.dp).fillMaxWidth().height(4.dp),
+                    color = c.accent, trackColor = c.chip, gapSize = 0.dp, drawStopIndicator = {},
+                )
             }
+            if (action != null) Text(action, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.accent, modifier = Modifier.padding(top = 4.dp))
         }
     }
 }

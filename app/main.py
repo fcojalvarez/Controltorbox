@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -12,9 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from urllib.parse import urlsplit
 
 from . import language
 from . import titles
@@ -121,7 +124,7 @@ class AnalysisCache:
     def _save(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+            self.path.write_text(json.dumps(self._data, separators=(",", ":")), encoding="utf-8")
         except OSError as exc:  # la caché es opcional: no rompemos nada
             log.warning("No se pudo guardar la caché de análisis: %s", exc)
 
@@ -147,9 +150,10 @@ class AnalysisCache:
                 self._data.pop(key, None)
             self._save()
 
-    def drop(self, key: str) -> None:
+    def drop(self, keys: set[str]) -> None:
         with self._lock:
-            if self._data.pop(key, None) is not None:
+            found = [k for k in keys if self._data.pop(k, None) is not None]
+            if found:
                 self._save()
 
 
@@ -361,6 +365,55 @@ def build_item(kind: str, raw: dict, cache: AnalysisCache) -> dict:
     }
 
 
+def error_text(exc: Exception, limit: int = 300) -> str:
+    """Mensaje para la interfaz, sin enlaces de descarga."""
+    return language.redact(str(exc))[:limit]
+
+
+# ---------------------------------------------------------------------------
+# Seguridad de la web local
+# ---------------------------------------------------------------------------
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'self'; media-src 'self' blob:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
+def allowed_host(host: str, extra: set[str]) -> bool:
+    """¿Se puede servir la app en esta dirección?
+
+    Se aceptan IP, nombres de la red local (sin punto, .local, .lan, .home, .internal) y los de
+    CONTROLTORBOX_ALLOWED_HOSTS. Un dominio de internet apuntado a tu equipo («DNS rebinding»)
+    no entra: esa web podría leer y borrar tu TorBox si el token está en .env.
+    """
+    try:
+        name = (urlsplit(f"//{host}").hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return "." not in name or name.endswith((".local", ".localhost", ".lan", ".home", ".home.arpa", ".internal")) or name in extra
+
+
+def same_origin(headers) -> bool:
+    """Las peticiones que cambian algo solo se aceptan desde la propia app."""
+    if headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+        return False
+    origin = headers.get("origin")
+    return origin is None or urlsplit(origin).netloc.lower() == headers.get("host", "").lower()
+
+
 def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
     _load_dotenv()
     data_dir = resolve_data_dir(data_dir)
@@ -386,7 +439,27 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
             return client_factory(api_key)
         return TorboxClient(api_key, os.environ.get("TORBOX_BASE_URL", DEFAULT_BASE_URL))
 
-    app = FastAPI(title="Controltorbox")
+    app = FastAPI(title="Controltorbox", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    extra_hosts = {h.strip().lower() for h in os.environ.get("CONTROLTORBOX_ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+    @app.middleware("http")
+    async def protect(request, call_next):
+        if not allowed_host(request.headers.get("host", ""), extra_hosts):
+            response = JSONResponse(status_code=400, content={
+                "detail": "Dirección no permitida. Si usas un dominio propio, añádelo a CONTROLTORBOX_ALLOWED_HOSTS."})
+        elif request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin(request.headers):
+            response = JSONResponse(status_code=403, content={"detail": "Petición de otro sitio web rechazada."})
+        else:
+            response = await call_next(request)
+            if request.url.path.startswith("/static/") and "v" in request.query_params and response.status_code == 200:
+                # La URL lleva la huella del contenido: el navegador no necesita volver a pedirla.
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif request.url.path.startswith("/api/"):
+                response.headers.setdefault("Cache-Control", "no-store")
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        return response
 
     @app.exception_handler(StorageError)
     async def storage_error(request, exc: StorageError):
@@ -399,30 +472,69 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
         log.exception("Error inesperado en %s", request.url.path)
         return JSONResponse(
             status_code=500,
-            content={"detail": f"Error interno: {type(exc).__name__}: {exc}"},
+            content={"detail": f"Error interno: {type(exc).__name__}: {error_text(exc)}"},
         )
 
-    def get_client(x_torbox_token: str | None = Header(default=None)):
-        try:
-            client = make_client(current_api_key(x_torbox_token)[0])
-        except TorboxError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        try:
-            yield client
-        finally:
-            client.close()
+    # -- conexión con TorBox -------------------------------------------------
+    # Un cliente por token, reutilizado: evita abrir una conexión TLS nueva en cada petición.
+    clients: OrderedDict[str, object] = OrderedDict()
+    # Últimas listas leídas de TorBox. Las acciones locales (marcar, conservar, analizar,
+    # escuchar) trabajan sobre ellas sin volver a pedir toda la biblioteca.
+    raw_lists: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+    LIST_TTL = 10 * 60
+    lock = threading.Lock()
 
-    def _fetch_all(client) -> list[dict]:
-        items, errors = [], []
-        for kind in KINDS:
+    def account_id(api_key: str) -> str:
+        return hashlib.sha256(api_key.encode()).hexdigest()
+
+    def get_client(x_torbox_token: str | None = Header(default=None)):
+        api_key = current_api_key(x_torbox_token)[0]
+        who = account_id(api_key)
+        with lock:
+            client = clients.get(who)
+            if client is None:
+                try:
+                    client = make_client(api_key)
+                except TorboxError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
+                client.account_id = who
+                clients[who] = client
+                while len(clients) > 4:
+                    old, _ = clients.popitem(last=False)
+                    for k in [k for k in raw_lists if k[0] == old]:
+                        raw_lists.pop(k, None)
+            clients.move_to_end(who)
+        return client
+
+    def raw_list(client, kind: str, fresh: bool = False) -> list[dict]:
+        k = (client.account_id, kind)
+        entry = raw_lists.get(k)
+        if not fresh and entry and time.monotonic() - entry[0] < LIST_TTL:
+            return entry[1]
+        data = client.list(kind)
+        raw_lists[k] = (time.monotonic(), data)
+        return data
+
+    def for_each_kind(fn) -> list[tuple[str, object, str | None]]:
+        """Ejecuta fn(tipo) a la vez para los tres tipos: [(tipo, resultado, error)]."""
+        def one(kind: str):
             try:
-                for raw in client.list(kind):
-                    items.append(build_item(kind, raw, cache))
+                return kind, fn(kind), None
             except TorboxError as exc:
-                errors.append(f"{kind}: {exc}")
+                return kind, [], str(exc)
+
+        with ThreadPoolExecutor(max_workers=len(KINDS)) as pool:
+            return list(pool.map(one, KINDS))
+
+    def _fetch_all(client, fresh: bool) -> tuple[list[dict], list[str]]:
+        items, errors = [], []
+        for kind, raws, error in for_each_kind(lambda k: raw_list(client, k, fresh)):
+            if error:
+                errors.append(f"{kind}: {error}")
+            items += [build_item(kind, raw, cache) for raw in raws]
         if errors and not items:
             raise HTTPException(status_code=502, detail="; ".join(errors))
-        return items
+        return items, errors
 
     @app.get("/api/status")
     def status(x_torbox_token: str | None = Header(default=None)):
@@ -431,6 +543,7 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
             "version": app_version(),
             "api_key_configured": bool(key),
             "api_key_source": source,
+            "api_key_masked": mask_key(key),
             # True si se puede analizar (con ffprobe o, si no, con ffmpeg)
             "ffprobe": any(tools().values()),
         }
@@ -473,15 +586,16 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
         return get_settings(None)
 
     @app.get("/api/items")
-    def list_items(client=Depends(get_client)):
-        items = _fetch_all(client)
+    def list_items(fresh: bool = False, client=Depends(get_client)):
+        """`fresh=true` vuelve a leer TorBox; si no, se reutiliza la última lectura."""
+        items, errors = _fetch_all(client, fresh)
         items.sort(key=lambda i: i["size"] or 0, reverse=True)
         dups = find_duplicates(items)
         for it in items:
             d = dups.get(_key(it["kind"], it["id"]))
             it["duplicate_group"] = d["group"] if d else None
             it["duplicate_label"] = d["label"] if d else None
-        return {"items": items}
+        return {"items": items, "errors": errors}
 
     # -- análisis y escucha ------------------------------------------------
     links: dict[tuple, tuple[float, str]] = {}
@@ -490,10 +604,13 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
 
     def link_for(client, kind: str, item_id: int, file_id: int) -> str:
         """Enlace de descarga de TorBox, reutilizado durante un rato."""
-        k = (kind, item_id, file_id)
+        k = (client.account_id, kind, item_id, file_id)
         now = time.monotonic()
-        if k in links and now - links[k][0] < LINK_TTL:
-            return links[k][1]
+        for old in [x for x, (t, _) in list(links.items()) if now - t >= LINK_TTL]:
+            links.pop(old, None)
+        hit = links.get(k)
+        if hit:
+            return hit[1]
         url = client.download_link(kind, item_id, file_id)
         links[k] = (now, url)
         return url
@@ -525,7 +642,7 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
                             "languages": langs, "tracks": info["tracks"], "duration": info["duration"], "error": None}
                 except Exception as exc:  # noqa: BLE001 - se informa por episodio
                     return {"file_id": f["id"], "name": name, "status": language.UNKNOWN,
-                            "languages": [], "tracks": [], "duration": None, "error": str(exc)[:200]}
+                            "languages": [], "tracks": [], "duration": None, "error": error_text(exc, 200)}
 
             with ThreadPoolExecutor(max_workers=3) as pool:
                 episodes = list(pool.map(one, videos))
@@ -545,9 +662,10 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
 
     def find_raw(client, kind: str, item_id: int) -> dict:
         try:
-            for raw in client.list(kind):
-                if raw.get("id") == item_id:
-                    return raw
+            for fresh in (False, True):   # si no está en la última lectura, se vuelve a pedir
+                for raw in raw_list(client, kind, fresh):
+                    if raw.get("id") == item_id:
+                        return raw
         except TorboxError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
         raise HTTPException(status_code=404, detail="No encontrado en TorBox")
@@ -574,7 +692,7 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
             except TorboxError as exc:
                 raise HTTPException(status_code=502, detail=str(exc))
             except Exception as exc:  # noqa: BLE001
-                raise HTTPException(status_code=502, detail=f"No se pudo leer el archivo: {str(exc)[:300]}")
+                raise HTTPException(status_code=502, detail=f"No se pudo leer el archivo: {error_text(exc)}")
             entry = cache.get(_key(kind, item_id)) or {}
         return {
             "tracks": entry.get("tracks", []),
@@ -603,8 +721,10 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
         ffmpeg = tools()["ffmpeg"]
         if not ffmpeg:
             raise HTTPException(status_code=400, detail="No se encuentra ffmpeg (necesario para escuchar el audio).")
-        ck = (kind, item_id, file_id, track, round(start), round(duration))
-        if ck not in clips:
+        ck = (client.account_id, kind, item_id, file_id, track, round(start), round(duration))
+        with lock:
+            clip = clips.get(ck)
+        if clip is None:
             raw = find_raw(client, kind, item_id)
             files = raw.get("files") or []
             target = next((f for f in files if f.get("id") == file_id), None) if file_id is not None else language.pick_main_video(files)
@@ -612,16 +732,21 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
                 raise HTTPException(status_code=400, detail="Este elemento no tiene archivo de vídeo")
             try:
                 url = link_for(client, kind, item_id, target["id"])
-                clips[ck] = language.extract_audio_clip(url, track, start, duration, ffmpeg)
+                clip = language.extract_audio_clip(url, track, start, duration, ffmpeg)
             except TorboxError as exc:
                 raise HTTPException(status_code=502, detail=str(exc))
             except Exception as exc:  # noqa: BLE001
-                raise HTTPException(status_code=502, detail=f"No se pudo extraer el audio: {str(exc)[:300]}")
+                raise HTTPException(status_code=502, detail=f"No se pudo extraer el audio: {error_text(exc)}")
+        with lock:
+            clips[ck] = clip
+            clips.move_to_end(ck)
             while len(clips) > 12:
                 clips.popitem(last=False)
-        clips.move_to_end(ck)
-        data, mime = clips[ck]
-        return Response(content=data, media_type=mime, headers={"Cache-Control": "private, max-age=600"})
+        data, mime = clip
+        return Response(content=data, media_type=mime, headers={
+            "Cache-Control": "private, max-age=600",
+            "Content-Encoding": "identity",   # el audio ya va comprimido: sin gzip
+        })
 
     @app.put("/api/items/{kind}/{item_id}/audio_status")
     def set_manual_status(kind: str, item_id: int, req: ManualStatusRequest):
@@ -653,22 +778,19 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
     def list_queued(client=Depends(get_client)):
         """Cola de TorBox de los tres tipos (si uno falla, se ignora)."""
         out, seen = [], set()
-        for kind in KINDS:
-            try:
-                for q in client.queued(kind):
-                    # Si el elemento dice su tipo, manda; y sin repetidos por si TorBox ignora «type».
-                    k = str(q.get("type") or "").lower()
-                    k = k if k in KINDS else kind
-                    if (k, q.get("id")) in seen:
-                        continue
-                    seen.add((k, q.get("id")))
-                    out.append({
-                        "kind": k, "id": q.get("id"), "name": q.get("name") or f"{k} en cola",
-                        "title": titles.clean(q.get("name") or ""),
-                        "created_at": _field(q, "created_at", "createdAt"),
-                    })
-            except TorboxError:
-                continue
+        for kind, queue, _ in for_each_kind(client.queued):
+            for q in queue:
+                # Si el elemento dice su tipo, manda; y sin repetidos por si TorBox ignora «type».
+                k = str(q.get("type") or "").lower()
+                k = k if k in KINDS else kind
+                if (k, q.get("id")) in seen:
+                    continue
+                seen.add((k, q.get("id")))
+                out.append({
+                    "kind": k, "id": q.get("id"), "name": q.get("name") or f"{k} en cola",
+                    "title": titles.clean(q.get("name") or ""),
+                    "created_at": _field(q, "created_at", "createdAt"),
+                })
         return {"queued": out}
 
     @app.post("/api/queued/{kind}/{queued_id}")
@@ -676,7 +798,7 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
         if kind not in KINDS:
             raise HTTPException(status_code=404, detail="Tipo desconocido")
         try:
-            client.control_queued(kind, queued_id, req.operation)
+            client.control_queued(queued_id, req.operation)
         except TorboxError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
         return {"ok": True}
@@ -695,10 +817,10 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
         raws = {}
         for kind in {r.kind for r in req.items}:
             try:
-                raw_list = client.list(kind)
+                found = raw_list(client, kind)
             except TorboxError as exc:
                 raise HTTPException(status_code=502, detail=str(exc))
-            for raw in raw_list:
+            for raw in found:
                 if _key(kind, raw.get("id")) in wanted:
                     raws[_key(kind, raw.get("id"))] = (kind, raw)
 
@@ -709,7 +831,7 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
             try:
                 result = probe_item(client, tl, kind, raw)
             except Exception as exc:  # noqa: BLE001 - se informa al usuario
-                return {"key": key, "error": str(exc)[:300]}
+                return {"key": key, "error": error_text(exc)}
             return {"key": key, **result}
 
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -718,14 +840,23 @@ def create_app(client_factory=None, data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/delete")
     def delete(req: ItemsRequest, client=Depends(get_client)):
-        results = []
-        for ref in req.items:
+        def one(ref: ItemRef) -> dict:
             try:
                 client.delete(ref.kind, ref.id)
-                cache.drop(_key(ref.kind, ref.id))
-                results.append({"kind": ref.kind, "id": ref.id, "ok": True})
             except TorboxError as exc:
-                results.append({"kind": ref.kind, "id": ref.id, "ok": False, "error": str(exc)})
+                return {"kind": ref.kind, "id": ref.id, "ok": False, "error": str(exc)}
+            return {"kind": ref.kind, "id": ref.id, "ok": True}
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(one, req.items))
+        gone = {_key(x["kind"], x["id"]) for x in results if x["ok"]}
+        cache.drop(gone)
+        # Se quitan de la última lectura: no hace falta volver a pedir la lista.
+        for kind in KINDS:
+            entry = raw_lists.get((client.account_id, kind))
+            if entry:
+                raw_lists[(client.account_id, kind)] = (
+                    entry[0], [raw for raw in entry[1] if _key(kind, raw.get("id")) not in gone])
         return {"results": results}
 
     @app.get("/")

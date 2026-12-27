@@ -15,6 +15,9 @@ object Duplicates {
     private val YEAR_RE = Regex("^(19[2-9]\\d|20[0-4]\\d)$")
     private val SE_RE = Regex("^s(\\d{1,2})(?:e(\\d{1,3}))?(?:e\\d{1,3})*$")
     private val SRANGE_RE = Regex("^s(\\d{1,2})s(\\d{1,2})$")
+    private val WWW_RE = Regex("^\\W*www\\.[a-z0-9-]+\\.[a-z]{2,4}\\W*")
+    private val SDASH_RE = Regex("\\bs(\\d{1,2})\\s*-\\s*s(\\d{1,2})\\b")
+    private val SPLIT_RE = Regex("[^a-z0-9]+")
     private val X_RE = Regex("^(\\d{1,2})x(\\d{2,3})$")
     private val SEASON_WORDS = setOf("season", "temporada", "temp")
     private val EXTS = listOf(".mkv", ".mp4", ".avi", ".m4v", ".ts", ".iso", ".mov", ".wmv")
@@ -33,9 +36,9 @@ object Duplicates {
     private fun tokens(name: String): List<String> {
         var n = Language.stripAccents(name).lowercase()
         for (ext in EXTS) if (n.endsWith(ext)) n = n.dropLast(ext.length)
-        n = n.replace(Regex("^\\W*www\\.[a-z0-9-]+\\.[a-z]{2,4}\\W*"), " ")
-        n = n.replace(Regex("\\bs(\\d{1,2})\\s*-\\s*s(\\d{1,2})\\b"), "s$1s$2")
-        return n.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        n = n.replace(WWW_RE, " ")
+        n = n.replace(SDASH_RE, "s$1s$2")
+        return n.split(SPLIT_RE).filter { it.isNotEmpty() }
     }
 
     fun parseName(name: String): ParsedName {

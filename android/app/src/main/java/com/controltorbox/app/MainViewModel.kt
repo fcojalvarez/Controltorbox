@@ -3,10 +3,19 @@ package com.controltorbox.app
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
@@ -44,11 +53,14 @@ data class ItemRow(
     val title: String = Titles.clean(item.name)
     val quality: String = Titles.quality(item.name)
     val size: Long get() = item.totalSize
-    val hasVideo: Boolean get() = item.mainVideo != null
+    val hasVideo: Boolean = item.mainVideo != null
+    val isSeries: Boolean = Duplicates.parseName(item.name).isSeries
 }
 
 data class UiState(
     val hasToken: Boolean = false,
+    /** Ya se ha leído TorBox al menos una vez (antes se muestra el esqueleto de carga). */
+    val loaded: Boolean = false,
     val loading: Boolean = false,
     val rows: List<ItemRow> = emptyList(),
     val error: String? = null,
@@ -58,6 +70,8 @@ data class UiState(
     val search: String = "",
     val sort: SortOrder = SortOrder.DATE_DESC,
     val analyzing: String? = null,
+    /** Avance de «Analizar» (0–1). */
+    val analyzeProgress: Float = 0f,
     val update: UpdateInfo? = null,
     val updateProgress: Float? = null,
     val updateDismissed: Boolean = false,
@@ -78,18 +92,22 @@ data class UiState(
     val busy: Set<String> = emptySet(),
 ) {
     /** Descargas sin terminar: primero las atascadas, luego por progreso. */
-    val downloading: List<ItemRow> get() = rows.filter { it.item.inProgress }
-        .sortedWith(compareByDescending<ItemRow> { it.item.stalled }.thenByDescending { it.item.progress })
+    val downloading: List<ItemRow> by lazy {
+        rows.filter { it.item.inProgress }
+            .sortedWith(compareByDescending<ItemRow> { it.item.stalled }.thenByDescending { it.item.progress })
+    }
     val stalledCount: Int get() = rows.count { it.item.stalled }
 
     /** Lo que TorBox quitará en los próximos días (los ya caducados también). */
-    val expiringRows: List<ItemRow> get() = rows.mapNotNull { r -> r.item.expiresAtInstant?.let { r to it } }
-        .filter { (_, at) -> Expiry.isSoon(at) }.sortedBy { it.second }.map { it.first }
+    val expiringRows: List<ItemRow> by lazy {
+        rows.mapNotNull { r -> r.item.expiresAtInstant?.let { r to it } }
+            .filter { (_, at) -> Expiry.isSoon(at) }.sortedBy { it.second }.map { it.first }
+    }
 
     /** Tu aviso de espacio en bytes (null si está desactivado). */
     val alertLimit: Long? get() = if (notifyStorage && storageLimitGb > 0) storageLimitGb.toLong() * GB else null
 
-    val totalSize: Long get() = rows.sumOf { it.size }
+    val totalSize: Long by lazy { rows.sumOf { it.size } }
     fun sizeOf(kind: Kind) = rows.filter { it.item.kind == kind }.sumOf { it.size }
     fun row(key: String) = rows.firstOrNull { it.key == key }
 
@@ -111,9 +129,15 @@ data class UiState(
             DupGroup(id, members.first().duplicate!!.label, ranked, keep)
         }.sortedByDescending { g -> g.members.sumOf { it.size } }
     }
+    /** Lo que se puede borrar sin dudas: sin español confirmado y copias repetidas (sin contar dos veces). */
+    val reclaimable: Long by lazy {
+        (reviewRows.filter { it.status == AudioStatus.NO_ES } + duplicateGroups.flatMap { it.toDelete })
+            .distinctBy { it.key }.sumOf { it.size }
+    }
+
     val duplicateFreeable: Long get() = duplicateGroups.sumOf { it.freeable }
 
-    val recent: List<ItemRow> get() = sortRows(rows, SortOrder.DATE_DESC).filter { it.createdAt != null }.take(3)
+    val recent: List<ItemRow> by lazy { sortRows(rows, SortOrder.DATE_DESC).filter { it.createdAt != null }.take(5) }
 
     val libraryRows: List<ItemRow> by lazy {
         val q = search.trim().lowercase()
@@ -186,6 +210,9 @@ fun UiState.withLimits(store: Store): UiState {
 }
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
+    /** Vive aquí para no perder la pantalla abierta al girar el móvil. */
+    val nav = Nav()
+
     val store = Store(app)
     private var items: List<TorboxItem> = emptyList()
     private val _state = MutableStateFlow(
@@ -199,19 +226,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun api() = TorboxApi(store.token)
 
-    fun rebuildRows() {
+    fun rebuildRows() = publish(items, buildRows(items))
+
+    /** Igual, pero calculando fuera del hilo de la interfaz (bibliotecas grandes). */
+    private suspend fun rebuildRowsAsync() {
+        val source = items
+        publish(source, withContext(Dispatchers.Default) { buildRows(source) })
+    }
+
+    private fun buildRows(items: List<TorboxItem>): List<ItemRow> {
         val analyses = store.analyses()
         val manual = store.manualMarks()
         val kept = store.kept
         val dups = Duplicates.find(items)
-        val rows = items.map { item ->
+        return items.map { item ->
             val (status, source) = store.statusOf(item, analyses, manual)
             ItemRow(item, status, source, analyses[item.key], dups[item.key], UiState.parseDate(item.createdAt), item.key in kept)
         }
+    }
+
+    private fun publish(source: List<TorboxItem>, rows: List<ItemRow>) {
+        if (source !== items) return   // mientras tanto llegó una lista más nueva
         val keys = rows.map { it.key }.toSet()
         _state.update {
             it.copy(
                 rows = rows,
+                loaded = true,
                 selected = it.selected intersect keys,
                 decisions = it.decisions.filterKeys { k -> k in keys },
                 hasToken = store.token.isNotBlank(),
@@ -227,36 +267,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     internal fun setStateForPreview(transform: (UiState) -> UiState) = _state.update(transform)
 
+    private var refreshJob: Job? = null
+    private var lastRefresh = 0L
+    private var accountLoaded = false
+
+    /** Al abrir la app (o girar el móvil): solo se vuelve a pedir si lo último no es reciente. */
+    fun refreshIfStale(maxAgeMs: Long = 60_000) {
+        if (refreshJob?.isActive == true || System.currentTimeMillis() - lastRefresh < maxAgeMs) return
+        refresh()
+    }
+
     fun refresh() {
         if (store.token.isBlank()) {
             _state.update { it.copy(hasToken = false, rows = emptyList()) }
             return
         }
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        val api = api()
+        refreshJob = viewModelScope.launch {
             _state.update { it.copy(loading = true, error = null) }
-            try {
-                val (list, errors) = api().listAll()
-                items = list
-                rebuildRows()
-                _state.update { it.copy(error = errors.takeIf { e -> e.isNotEmpty() }?.joinToString("\n")) }
-                // Cola de TorBox (si falla un tipo, se ignora).
-                val queued = api().queuedAll()
-                _state.update { it.copy(queued = queued) }
-                // Plan y límite de la cuenta (si falla, se mantiene lo último guardado).
+            // La cola y la cuenta van a la vez que la lista; si fallan, se mantiene lo que hubiera.
+            launch { val q = api.queuedAll(); _state.update { it.copy(queued = q) } }
+            if (!accountLoaded) launch {
                 try {
-                    val acc = api().account()
+                    val acc = api.account()
                     store.accountPlan = acc.plan
                     store.accountLimitDetected = acc.storageLimitBytes
+                    accountLoaded = true
                     _state.update { it.withLimits(store) }
                 } catch (e: TorboxException) { /* no es imprescindible */ }
-                // Primera carga: memorizamos lo que hay para que los avisos solo hablen de lo nuevo.
-                if (store.monitorState == null) {
+            }
+            try {
+                val (list, errors) = api.listAll()
+                items = list
+                lastRefresh = System.currentTimeMillis()
+                rebuildRowsAsync()
+                _state.update { it.copy(error = errors.takeIf { e -> e.isNotEmpty() }?.joinToString("\n")) }
+                // Primera carga completa: memorizamos lo que hay para que los avisos solo hablen de lo nuevo.
+                if (store.monitorState == null && errors.isEmpty()) {
                     store.monitorState = Monitor.check(null, list, store.alertSettings).second
                 }
-            } catch (e: TorboxException) {
-                _state.update { it.copy(error = e.message) }
-            } finally {
                 _state.update { it.copy(loading = false, update = store.availableUpdate) }
+            } catch (e: TorboxException) {
+                _state.update { it.copy(error = e.message, loading = false, loaded = true) }
             }
         }
     }
@@ -268,6 +321,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         store.sort = s.key
         _state.update { it.copy(sort = s) }
     }
+
+    fun selectAll(keys: Collection<String>) = _state.update { it.copy(selected = it.selected + keys) }
 
     fun toggleSelected(key: String) = _state.update {
         it.copy(selected = if (key in it.selected) it.selected - key else it.selected + key)
@@ -314,24 +369,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (targets.isEmpty()) return
         viewModelScope.launch {
             _state.update { it.copy(loading = true) }
-            val failed = mutableListOf<String>()
-            val done = mutableListOf<String>()
-            for (t in targets) {
-                try {
-                    api().delete(t.kind, t.id)
-                    done += t.key
-                } catch (e: TorboxException) {
-                    failed += "${Titles.clean(t.name)}: ${e.message}"
-                }
+            val api = api()
+            val slots = Semaphore(4)   // hasta 4 borrados a la vez
+            val results = coroutineScope {
+                targets.map { t ->
+                    async {
+                        slots.withPermit {
+                            try { api.delete(t.kind, t.id); null } catch (e: TorboxException) { "${Titles.clean(t.name)}: ${e.message}" }
+                        }
+                    }
+                }.awaitAll()
             }
+            val failed = results.filterNotNull()
+            val done = targets.filterIndexed { i, _ -> results[i] == null }.map { it.key }.toSet()
             store.forget(done)
             items = items.filter { it.key !in done }
-            rebuildRows()
+            rebuildRowsAsync()
             val freed = targets.filter { it.key in done }.sumOf { it.totalSize }
             _state.update {
                 it.copy(
                     loading = false,
-                    selected = it.selected - done.toSet(),
+                    selected = it.selected - done,
                     message = if (done.isNotEmpty()) "Borrados ${done.size} · liberados ${Format.size(freed)}" else null,
                     error = failed.takeIf { f -> f.isNotEmpty() }?.let { f -> "No se pudieron borrar ${f.size}:\n${f.first()}" },
                 )
@@ -391,6 +449,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val tracks = AudioProbe.probe(getApplication(), linkFor(item, f.id))
                     val langs = tracks.map { it.language }
                     EpisodeAnalysis(f.id, f.displayName, Language.classify(langs), langs, tracks)
+                } catch (e: CancellationException) {
+                    // El tiempo de espera también llega aquí: solo se propaga si se ha cancelado la tarea.
+                    if (e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                    EpisodeAnalysis(f.id, f.displayName, AudioStatus.UNKNOWN, emptyList(), emptyList(), "tarda demasiado en responder")
                 } catch (e: Exception) {
                     EpisodeAnalysis(f.id, f.displayName, AudioStatus.UNKNOWN, emptyList(), emptyList(), e.message ?: "error")
                 }
@@ -404,7 +466,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         store.saveAnalysis(item.key, analysis)
-        rebuildRows()
+        rebuildRowsAsync()
         return analysis
     }
 
@@ -415,15 +477,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             var errors = 0
             var withEs = 0
-            targets.forEachIndexed { i, item ->
-                _state.update { it.copy(analyzing = "Analizando ${i + 1} de ${targets.size}…") }
-                try {
-                    val a = analyze(item) { ep, n ->
-                        if (n > 1) _state.update { it.copy(analyzing = "Analizando ${i + 1} de ${targets.size} · episodio $ep de $n…") }
+            var done = 0
+            fun show() = _state.update {
+                it.copy(analyzing = "Analizando… $done de ${targets.size}", analyzeProgress = done.toFloat() / targets.size)
+            }
+            show()
+            val slots = Semaphore(3)   // casi todo es esperar a la red: de tres en tres
+            coroutineScope {
+                targets.forEach { item ->
+                    launch {
+                        slots.withPermit {
+                            try {
+                                if (analyze(item).status == AudioStatus.ES) withEs++
+                            } catch (e: CancellationException) {
+                                if (e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                                errors++
+                            } catch (e: Exception) {
+                                errors++
+                            }
+                            done++
+                            show()
+                        }
                     }
-                    if (a.status == AudioStatus.ES) withEs++
-                } catch (e: Exception) {
-                    errors++
                 }
             }
             _state.update {
@@ -447,6 +522,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         TorboxApi(token.trim()).list(Kind.TORRENT)
         store.token = token.trim()
         store.monitorState = null
+        accountLoaded = false
         _state.update { it.copy(hasToken = true) }
         refresh()
     }
@@ -454,8 +530,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun clearToken() {
         store.token = ""
         store.monitorState = null
+        refreshJob?.cancel()
         items = emptyList()
-        _state.update { it.copy(hasToken = false, rows = emptyList(), selected = emptySet()) }
+        lastRefresh = 0
+        accountLoaded = false
+        _state.update { it.copy(hasToken = false, loaded = false, loading = false, rows = emptyList(), queued = emptyList(), selected = emptySet()) }
     }
 
     fun saveAlertSettings(s: AlertSettings) {

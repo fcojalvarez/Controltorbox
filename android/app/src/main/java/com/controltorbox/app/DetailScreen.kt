@@ -1,5 +1,8 @@
 package com.controltorbox.app
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -230,7 +233,7 @@ fun DetailContent(
 
             if (item.mainVideo != null) {
                 AppCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp)) {
+                    Column(Modifier.animateContentSize().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp)) {
                         Row(verticalAlignment = Alignment.Bottom) {
                             Text("Pistas de audio", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text, modifier = Modifier.weight(1f))
                             if (tracks != null) Text("${tracks.size} pista${if (tracks.size != 1) "s" else ""}", fontSize = 12.sp, color = c.muted)
@@ -318,9 +321,12 @@ fun DetailContent(
                         listOf(AudioStatus.ES to "Con español", AudioStatus.NO_ES to "Sin español", null to "Automático").forEachIndexed { i, (s, label) ->
                             val sel = manual == s
                             if (i > 0) Box(Modifier.size(width = 1.dp, height = 40.dp).background(c.borderStrong))
+                            val bg by animateColorAsState(
+                                if (sel) (if (s == AudioStatus.NO_ES) c.orangeSoft else if (s == null) c.chip else c.greenSoft) else c.surface, label = "opcion",
+                            )
                             Box(
                                 Modifier.weight(1f).height(40.dp)
-                                    .background(if (sel) (if (s == AudioStatus.NO_ES) c.orangeSoft else if (s == null) c.chip else c.greenSoft) else c.surface)
+                                    .background(bg)
                                     .clickable(role = Role.RadioButton) { onManual(s) },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -340,7 +346,7 @@ fun DetailContent(
                         TextButton(onClick = { showFiles = !showFiles }) {
                             Text("${if (showFiles) "Ocultar" else "Ver"} los ${item.files.size} archivos", fontSize = 13.sp)
                         }
-                        if (showFiles) {
+                        AnimatedVisibility(showFiles) { Column {
                             item.files.sortedByDescending { it.size }.forEach { f ->
                                 Row(Modifier.padding(vertical = 3.dp)) {
                                     Text(
@@ -354,7 +360,7 @@ fun DetailContent(
                                 "TorBox no permite borrar archivos sueltos: se borra el elemento completo.",
                                 fontSize = 12.sp, color = c.muted, modifier = Modifier.padding(vertical = 8.dp),
                             )
-                        }
+                        } }
                     }
                 }
             }
@@ -376,11 +382,13 @@ fun DetailContent(
 @Composable
 private fun StatusBanner(row: ItemRow) {
     val c = C.c
-    val (bg, fg, title) = when (row.status) {
+    val (targetBg, targetFg, title) = when (row.status) {
         AudioStatus.ES -> Triple(c.greenSoft, c.greenText, "Tiene audio en español")
         AudioStatus.NO_ES -> Triple(c.orangeSoft, c.orange, "No tiene audio en español")
         AudioStatus.UNKNOWN -> Triple(c.chip, c.chipText, "Idioma sin comprobar")
     }
+    val bg by animateColorAsState(targetBg, label = "fondo")
+    val fg by animateColorAsState(targetFg, label = "texto")
     val sub = when (row.source) {
         AudioSource.ANALYZED -> row.analysis?.episodeSummary?.let { "Comprobado episodio a episodio: ${it.replaceFirstChar { ch -> ch.lowercase() }}" }
             ?: "Comprobado leyendo las pistas del archivo"
@@ -418,7 +426,7 @@ private fun TrackRow(t: AudioTrack, playback: PlaybackUi, onToggle: (Int) -> Uni
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).border(border, RoundedCornerShape(14.dp))
             .background(if (isPlaying) c.greenSoft.copy(alpha = 0.5f) else Color.Transparent)
-            .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+            .animateContentSize().padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -426,7 +434,7 @@ private fun TrackRow(t: AudioTrack, playback: PlaybackUi, onToggle: (Int) -> Uni
                     Text(Language.displayName(t.language), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.text)
                     if (isPlaying) {
                         Text(
-                            "Sonando", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color.White,
+                            "Sonando", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.onStrong,
                             modifier = Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(c.green).padding(horizontal = 7.dp, vertical = 2.dp),
                         )
                     }
@@ -438,7 +446,7 @@ private fun TrackRow(t: AudioTrack, playback: PlaybackUi, onToggle: (Int) -> Uni
                 modifier = Modifier.size(44.dp).then(if (!isPlaying) Modifier.border(1.dp, c.borderStrong, CircleShape) else Modifier),
                 colors = IconButtonDefaults.iconButtonColors(
                     containerColor = if (isPlaying) c.green else c.surface,
-                    contentColor = if (isPlaying) Color.White else c.text,
+                    contentColor = if (isPlaying) c.onStrong else c.text,
                     disabledContainerColor = c.bg, disabledContentColor = c.faint,
                 ),
             ) {
@@ -497,10 +505,7 @@ private fun DownloadStatusCard(item: TorboxItem, onReannounce: () -> Unit, onPau
                 when { item.stalled -> "Descarga atascada"; item.paused -> "Descarga en pausa"; else -> "Descargando" },
                 fontSize = 16.sp, fontWeight = FontWeight.Bold, color = if (item.stalled) c.orange else c.text,
             )
-            LinearProgressIndicator(
-                progress = { item.progress }, modifier = Modifier.fillMaxWidth(),
-                color = if (item.stalled) c.orange else c.accent, trackColor = c.chip,
-            )
+            DownloadBar(item)
             Text(downloadLine(item), fontSize = 12.sp, color = c.chipText)
             if (item.stalled) {
                 Text(

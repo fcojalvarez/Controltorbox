@@ -1,5 +1,13 @@
 package com.controltorbox.app
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -14,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -51,20 +58,23 @@ fun LibraryScreen(vm: MainViewModel, state: UiState, nav: Nav) {
     val c = C.c
     val rows = state.libraryRows
     val selecting = state.selected.isNotEmpty()
+    // Mientras la barra se esconde, sigue mostrando lo último que había seleccionado.
+    var lastSelection by remember { mutableStateOf<List<ItemRow>>(emptyList()) }
+    val selection = if (selecting) state.selectedRows.also { lastSelection = it } else lastSelection
     var confirm by remember { mutableStateOf(false) }
 
-    Box(Modifier.fillMaxSize()) {
+    RefreshBox(vm, state) {
         LazyColumn(
-            Modifier.fillMaxSize().statusBarsPadding(),
+            Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (selecting) 96.dp else 24.dp),
         ) {
-            item {
+            item(key = "cabecera") {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(bottom = 8.dp)) {
                     if (selecting) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = vm::clearSelection) { Icon(Ic.Close, "Cancelar selección", tint = c.text) }
                             Text("${state.selected.size} seleccionados", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = c.text, modifier = Modifier.weight(1f))
-                            TextButton(onClick = { rows.forEach { if (it.key !in state.selected) vm.toggleSelected(it.key) } }) { Text("Todos") }
+                            TextButton(onClick = { vm.selectAll(rows.map { it.key }) }) { Text("Todos") }
                         }
                     } else {
                         Text("Biblioteca", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = c.text, modifier = Modifier.padding(vertical = 8.dp))
@@ -111,7 +121,10 @@ fun LibraryScreen(vm: MainViewModel, state: UiState, nav: Nav) {
                 }
             }
             if (rows.isEmpty()) {
-                item { Text("No hay nada con estos filtros.", color = c.muted, modifier = Modifier.padding(24.dp)) }
+                item(key = "vacio") {
+                    if (state.rows.isEmpty()) EmptyState(Ic.Library, "Tu biblioteca está vacía", "Lo que añadas a TorBox aparecerá aquí.")
+                    else EmptyState(Ic.Search, "Sin resultados", "Prueba con otro filtro o busca otra cosa.")
+                }
             }
             itemsIndexed(rows, key = { _, r -> r.key }) { i, r ->
                 val first = i == 0
@@ -121,8 +134,9 @@ fun LibraryScreen(vm: MainViewModel, state: UiState, nav: Nav) {
                     bottomStart = if (last) 18.dp else 0.dp, bottomEnd = if (last) 18.dp else 0.dp,
                 )
                 val selected = r.key in state.selected
+                val bg by animateColorAsState(if (selected) c.accentSoft else c.surface, label = "fila")
                 Column(
-                    Modifier.fillMaxWidth().clip(shape).background(if (selected) c.accentSoft else c.surface)
+                    Modifier.animateItem().fillMaxWidth().clip(shape).background(bg)
                         .combinedClickable(
                             onClick = { if (selecting) vm.toggleSelected(r.key) else nav.open(Route.Detail(r.key)) },
                             onLongClick = { vm.toggleSelected(r.key) },
@@ -130,7 +144,7 @@ fun LibraryScreen(vm: MainViewModel, state: UiState, nav: Nav) {
                         .padding(horizontal = 16.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (selecting) {
+                        AnimatedVisibility(selecting, enter = expandHorizontally() + fadeIn(), exit = shrinkHorizontally() + fadeOut()) {
                             Checkbox(
                                 checked = selected, onCheckedChange = { vm.toggleSelected(r.key) },
                                 colors = CheckboxDefaults.colors(checkedColor = c.accent),
@@ -142,7 +156,7 @@ fun LibraryScreen(vm: MainViewModel, state: UiState, nav: Nav) {
                 }
             }
             if (rows.isNotEmpty() && !selecting) {
-                item {
+                item(key = "ayuda") {
                     Text(
                         "Mantén pulsado un elemento para seleccionar varios", fontSize = 12.sp, color = c.muted,
                         modifier = Modifier.fillMaxWidth().padding(top = 12.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -151,16 +165,18 @@ fun LibraryScreen(vm: MainViewModel, state: UiState, nav: Nav) {
             }
         }
 
-        if (selecting) {
+        AnimatedVisibility(
+            selecting, modifier = Modifier.align(Alignment.BottomCenter),
+            enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut(),
+        ) {
             Surface(
                 color = c.surface, shadowElevation = 8.dp, shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, c.border),
-                modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp).fillMaxWidth(),
+                border = BorderStroke(1.dp, c.border), modifier = Modifier.padding(12.dp).fillMaxWidth(),
             ) {
                 Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("${state.selected.size} seleccionados", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.text)
-                        Text(Format.size(state.selectedRows.sumOf { it.size }), fontSize = 12.sp, color = c.muted)
+                        Text("${selection.size} seleccionados", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.text)
+                        Text(Format.size(selection.sumOf { it.size }), fontSize = 12.sp, color = c.muted)
                     }
                     PillButton("Borrar", { confirm = true }, color = c.orange, icon = Ic.Trash, height = 44.dp)
                 }

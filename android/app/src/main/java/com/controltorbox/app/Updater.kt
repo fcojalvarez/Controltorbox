@@ -54,12 +54,17 @@ class Updater(
                         out.outputStream().use { output ->
                             val buf = ByteArray(64 * 1024)
                             var done = 0L
+                            var shown = -1
                             while (true) {
                                 val n = input.read(buf)
                                 if (n < 0) break
                                 output.write(buf, 0, n)
                                 done += n
-                                if (total > 0) onProgress(done.toFloat() / total)
+                                if (total > 0) {
+                                    // Un aviso por cada 1 %: cada uno repinta la pantalla.
+                                    val pct = (done * 100 / total).toInt()
+                                    if (pct != shown) { shown = pct; onProgress(done.toFloat() / total) }
+                                }
                             }
                         }
                     }
@@ -89,7 +94,11 @@ class Updater(
             val code = o.optInt("versionCode", -1)
             if (code < 0) throw TorboxException("Información de versión no válida")
             val apk = o.optString("apk", "Controltorbox.apk")
-            val apkUrl = if (apk.startsWith("http")) apk else baseUrl.substringBeforeLast('/') + "/" + apk
+            // El APK solo puede venir de la misma publicación que «version.json».
+            val base = baseUrl.substringBeforeLast('/') + "/"
+            val file = apk.removePrefix(base)
+            if (!Regex("[A-Za-z0-9._-]+\\.apk").matches(file)) throw TorboxException("Información de versión no válida")
+            val apkUrl = base + file
             return UpdateInfo(code, o.optString("versionName", code.toString()), apkUrl)
         }
 

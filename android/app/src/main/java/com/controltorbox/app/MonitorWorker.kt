@@ -45,7 +45,9 @@ class MonitorWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         // 2) TorBox: nuevos sin español, duplicados y espacio.
         if (store.token.isNotBlank()) {
             try {
-                val items = TorboxApi(store.token).listAll().first
+                val (items, errors) = TorboxApi(store.token).listAll()
+                // Con una lista incompleta, lo que falta parecería «nuevo» la próxima vez.
+                if (errors.isNotEmpty()) throw TorboxException(errors.joinToString("; "))
                 val analyses = store.analyses()
                 val manual = store.manualMarks()
                 val (alerts, state) = Monitor.check(store.monitorState, items, settings) {

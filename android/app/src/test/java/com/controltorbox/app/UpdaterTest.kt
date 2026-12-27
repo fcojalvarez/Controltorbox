@@ -58,10 +58,16 @@ class UpdaterTest {
         updater().latest()
     }
 
-    @Test fun parseAbsoluteApkUrl() {
-        val i = Updater.parse("""{"versionCode":3,"apk":"https://x.example/a.apk"}""", "https://h/v.json")
-        assertEquals("https://x.example/a.apk", i.apkUrl)
+    @Test fun apkMustComeFromTheSameRelease() {
+        val i = Updater.parse("""{"versionCode":3,"apk":"https://h/r/a.apk"}""", "https://h/r/v.json")
+        assertEquals("https://h/r/a.apk", i.apkUrl)
         assertEquals("3", i.versionName)
+        for (bad in listOf("https://x.example/a.apk", "../otra/a.apk", "http://h/r/a.apk")) {
+            try {
+                Updater.parse("""{"versionCode":3,"apk":"$bad"}""", "https://h/r/v.json")
+                org.junit.Assert.fail(bad)
+            } catch (e: TorboxException) { /* rechazado */ }
+        }
     }
 
     @Test fun downloadWritesApkAndReportsProgress() = runTest {
